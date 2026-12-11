@@ -94,6 +94,7 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
     NSMutableArray *_parts; NSCondition *_cond; NSMutableArray *_q2[2]; uint64_t _moves;
     uint32_t _session, _gen; volatile int _ctlFd; dispatch_queue_t _sendQ;
     CGPoint _panLast; CGPoint _scrollLast; CGPoint _vel; int _momentum;
+    BOOL _penDown, _penProx, _eraser; double _penUpT; int _penGen;   // Pencil：是否贴着屏幕 / 是否已告诉 Mac "笔在范围内" / 橡皮擦模式 / 抬笔时间
     atomic_int _dirty;
     os_unfair_lock _lock; id<MTLCommandBuffer> _lastCB; id<MTLTexture> _show;
     double _latSum, _latMax; int _latN; volatile double _showRecv;
@@ -758,6 +759,8 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
 // type 10 指针: [u8 src 0手指 1Pencil 2妙控板][u8 buttons][u16 x][u16 y][u16 pressure]   坐标为 2732×2048 像素
 // type 11 滚动: [i16 dx][i16 dy][u8 phase 1开始 2进行 3结束 6惯性开始 4惯性 5惯性结束]
 // type 12 按键: [u8 down][u16 HID usage]
+// type 10 来自 Pencil 时多 4 字节: [i16 tiltX][i16 tiltY]（-32767..32767，对应 -1..1）
+// type 14 笔进出范围: [u8 1进入 0离开][u8 1笔尖 3橡皮擦]
 - (void)send:(uint8_t)type bytes:(const uint8_t *)b len:(int)n {
     NSData *d = [NSData dataWithBytes:b length:n];
     dispatch_async(_sendQ, ^{
@@ -768,12 +771,14 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
         send(fd, m, 5 + d.length, 0);
     });
 }
-- (void)pointer:(int)src buttons:(int)btn at:(CGPoint)pt pressure:(double)pr {
+- (void)pointer:(int)src buttons:(int)btn at:(CGPoint)pt pressure:(double)pr { [self pointer:src buttons:btn at:pt pressure:pr tiltX:0 tiltY:0]; }
+- (void)pointer:(int)src buttons:(int)btn at:(CGPoint)pt pressure:(double)pr tiltX:(double)tx tiltY:(double)ty {
     CGSize v = self.view.bounds.size;
     int x = MAX(0, MIN(W - 1, (int)lround(pt.x * W / v.width))), y = MAX(0, MIN(H - 1, (int)lround(pt.y * H / v.height)));
     int p = (int)lround(MAX(0, MIN(1, pr)) * 65535);
-    uint8_t b[8] = {src, btn, x >> 8, x, y >> 8, y, p >> 8, p};
-    [self send:10 bytes:b len:8];
+    int16_t a = (int16_t)lround(MAX(-1, MIN(1, tx)) * 32767), c = (int16_t)lround(MAX(-1, MIN(1, ty)) * 32767);
+    uint8_t b[12] = {src, btn, x >> 8, x, y >> 8, y, p >> 8, p, (uint16_t)a >> 8, (uint8_t)a, (uint16_t)c >> 8, (uint8_t)c};
+    [self send:10 bytes:b len:src == 1 ? 12 : 8];
     if (src != 0) { _curX = x; _curY = y; atomic_store(&_curDirty, 1); }   // Pencil/妙控板：光标立即在本地跟手
 }
 - (void)scrollDX:(double)dx dy:(double)dy phase:(int)ph {
@@ -788,20 +793,43 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
     UIView *v = self.view; v.multipleTouchEnabled = YES;
     NSArray *direct = @[@(UITouchTypeDirect)];
     UITapGestureRecognizer *t1 = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap1:)];
-    t1.allowedTouchTypes = direct; [v addGestureRecognizer:t1];
+    t1.allowedTouchTypes = direct; t1.delegate = (id)self; [v addGestureRecognizer:t1];
     UITapGestureRecognizer *t2 = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap2:)];
-    t2.numberOfTouchesRequired = 2; t2.allowedTouchTypes = direct; [v addGestureRecognizer:t2];
+    t2.numberOfTouchesRequired = 2; t2.allowedTouchTypes = direct; t2.delegate = (id)self; [v addGestureRecognizer:t2];
     // 单指按住约 0.3 秒再移动 = 按下左键拖动（拖图标/窗口/框选）；不停顿直接滑 = 滚动
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(pressDrag:)];
-    lp.minimumPressDuration = CONF("holdms", 300) / 1000.0; lp.allowableMovement = 12; lp.allowedTouchTypes = direct;
+    lp.minimumPressDuration = CONF("holdms", 300) / 1000.0; lp.allowableMovement = 12; lp.allowedTouchTypes = direct; lp.delegate = (id)self;
     [v addGestureRecognizer:lp];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(fingerPan:)];
-    pan.allowedTouchTypes = direct; pan.maximumNumberOfTouches = 2; [v addGestureRecognizer:pan];
+    pan.allowedTouchTypes = direct; pan.maximumNumberOfTouches = 2; pan.delegate = (id)self; [v addGestureRecognizer:pan];
     UIPanGestureRecognizer *sc = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(trackpadScroll:)];
     sc.allowedTouchTypes = @[]; sc.allowedScrollTypesMask = UIScrollTypeMaskAll; [v addGestureRecognizer:sc];
     UIHoverGestureRecognizer *hv = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)];
     [v addGestureRecognizer:hv];
     [v addInteraction:[[UIPointerInteraction alloc] initWithDelegate:(id)self]];
+    UIPencilInteraction *pi = [UIPencilInteraction new]; pi.delegate = (id)self; [v addInteraction:pi];   // 双击笔身
+}
+/// 防误触：笔贴着屏幕、或刚抬笔不到 0.6 秒时，手指和手掌都不算操作；接触面很大的（手掌）任何时候都不算
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t {
+    if (t.type != UITouchTypeDirect) return YES;
+    if (CONF("palm", 1) == 0) return YES;
+    if (_penDown || CACurrentMediaTime() - _penUpT < 0.6) return NO;
+    if (t.majorRadius > CONF("palmradius", 35)) return NO;
+    return YES;
+}
+/// 双击笔身：跟随 iPad 设置里 Apple Pencil 的"双击"选项——"切换到橡皮擦"就切笔尖/橡皮擦，其他选项当作撤销（⌘Z），"关闭"就不做事
+- (void)pencilInteractionDidTap:(UIPencilInteraction *)i {
+    int mode = CONF("pencildoubletap", 0);   // 0 跟随系统，1 橡皮擦，2 撤销，3 关闭
+    if (!mode) { UIPencilPreferredAction a = UIPencilInteraction.preferredTapAction;
+        mode = a == UIPencilPreferredActionSwitchEraser ? 1 : a == UIPencilPreferredActionIgnore ? 3 : 2; }
+    if (mode == 1) {
+        _eraser = !_eraser;
+        if (_penProx) { uint8_t lv[2] = {0, _eraser ? 1 : 3}; [self send:14 bytes:lv len:2]; uint8_t en[2] = {1, _eraser ? 3 : 1}; [self send:14 bytes:en len:2]; }
+        os_log(L, "pencil double-tap: %{public}s", _eraser ? "eraser" : "pen");
+    } else if (mode == 2) {
+        uint8_t k[4][3] = {{1, 0, 0xE3}, {1, 0, 0x1D}, {0, 0, 0x1D}, {0, 0, 0xE3}};   // ⌘ 按下、Z 按下、Z 抬起、⌘ 抬起
+        for (int j = 0; j < 4; j++) [self send:12 bytes:k[j] len:3];
+    }
 }
 - (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)i styleForRegion:(UIPointerRegion *)r { return [UIPointerStyle hiddenPointerStyle]; }
 
@@ -862,9 +890,21 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
 - (void)touchesFor:(NSSet<UITouch *> *)ts event:(UIEvent *)e ended:(BOOL)ended {
     for (UITouch *t in ts) {
         if (t.type == UITouchTypePencil) {
+            if (!ended && !_penProx) { uint8_t en[2] = {1, _eraser ? 3 : 1}; [self send:14 bytes:en len:2]; _penProx = YES; }   // 告诉 Mac：数位笔进入范围
+            _penDown = !ended; if (ended) _penUpT = CACurrentMediaTime();
             NSArray *co = ended ? @[t] : [e coalescedTouchesForTouch:t] ?: @[t];
-            for (UITouch *c in co) [self pointer:1 buttons:ended ? 0 : 1 at:[c locationInView:self.view]
-                                          pressure:ended ? 0 : (c.maximumPossibleForce > 0 ? c.force / c.maximumPossibleForce : 1)];
+            for (UITouch *c in co) {
+                double m = cos(c.altitudeAngle), az = [c azimuthAngleInView:self.view];   // 倾斜程度（竖直 0，平躺 1）和方向
+                [self pointer:1 buttons:ended ? 0 : 1 at:[c locationInView:self.view]
+                     pressure:ended ? 0 : (c.maximumPossibleForce > 0 ? c.force / c.maximumPossibleForce : 1) tiltX:m * cos(az) tiltY:m * sin(az)];
+            }
+            if (ended) {   // 抬笔 1 秒内没再落笔 → 告诉 Mac 笔离开范围
+                int g = ++_penGen;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1e9)), dispatch_get_main_queue(), ^{
+                    if (g != self->_penGen || self->_penDown || !self->_penProx) return;
+                    uint8_t lv[2] = {0, self->_eraser ? 3 : 1}; [self send:14 bytes:lv len:2]; self->_penProx = NO;
+                });
+            }
         } else if (t.type == UITouchTypeIndirectPointer) {
             int b = 0;
             if (!ended) { UIEventButtonMask m = e.buttonMask; b = (m & UIEventButtonMaskPrimary ? 1 : 0) | (m & UIEventButtonMaskSecondary ? 2 : 0); if (!b) b = 1; }

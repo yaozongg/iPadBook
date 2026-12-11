@@ -366,7 +366,7 @@ static void vidClose(void) { int old = gVid; gVid = -1; if (old >= 0) close(old)
     int _busy; os_unfair_lock _pl; IOSurfaceRef _pending, _lastSurf; double _lastProcT; uint64_t _pendT, _curT; double _latSum, _latMax; int _latN; uint8_t _acc[NT];
     uint64_t *_HC, *_HS;
     @public CFMachPortRef _curTap; uint64_t _curHash;
-    CGEventSourceRef _src; dispatch_queue_t _inQ; int _btn, _clicks; BOOL _caps; CGEventFlags _mods; BOOL _fn; uint64_t _rawKeys; CFAbsoluteTime _lastDown; CGPoint _lastDownPt;   // 当前 / iPad 现有画面的行哈希（按竖条）
+    CGEventSourceRef _src; dispatch_queue_t _inQ; int _btn, _clicks; double _tiltX, _tiltY; BOOL _penEraser; BOOL _caps; CGEventFlags _mods; BOOL _fn; uint64_t _rawKeys; CFAbsoluteTime _lastDown; CGPoint _lastDownPt;   // 当前 / iPad 现有画面的行哈希（按竖条）
     uint8_t *_sent;                 // iPad 当前持有的画面（BGRA，W*H*4）
     BOOL _sentValid[NT];
     uint8_t *_out[NT];              // 每块压缩输出缓冲
@@ -1030,14 +1030,17 @@ static void initKeymap(void) {
         CGEventSetIntegerValueField(e, kCGMouseEventSubtype, kCGEventMouseSubtypeTabletPoint);
         CGEventSetIntegerValueField(e, kCGTabletEventPointX, (int64_t)p.x); CGEventSetIntegerValueField(e, kCGTabletEventPointY, (int64_t)p.y);
         CGEventSetDoubleValueField(e, kCGTabletEventPointPressure, pr);
+        CGEventSetDoubleValueField(e, kCGTabletEventTiltX, _tiltX); CGEventSetDoubleValueField(e, kCGTabletEventTiltY, _tiltY);
+        CGEventSetIntegerValueField(e, kCGTabletEventDeviceID, 1);
     }
     CGEventPost(kCGHIDEventTap, e); CFRelease(e);
 }
 
-- (void)onPointer:(const uint8_t *)b {
+- (void)onPointer:(const uint8_t *)b len:(int)n {
     int src = b[0], btn = b[1], x = (b[2] << 8) | b[3], y = (b[4] << 8) | b[5];
     double pr = ((b[6] << 8) | b[7]) / 65535.0;
     CGPoint p = [self toGlobal:x y:y]; BOOL tab = src == 1;
+    if (tab && n >= 12) { _tiltX = (int16_t)((b[8] << 8) | b[9]) / 32767.0; _tiltY = (int16_t)((b[10] << 8) | b[11]) / 32767.0; }
     int was = _btn, chg = was ^ btn;
     if (chg & 1) {
         if (btn & 1) {
@@ -1057,6 +1060,25 @@ static void initKeymap(void) {
         else [self postMouse:kCGEventMouseMoved at:p button:kCGMouseButtonLeft pressure:0 tablet:tab];
     }
     _btn = btn;
+}
+
+/// 数位笔进出范围（绘画软件靠它认出"这是笔"、以及笔尖还是橡皮擦）
+- (void)onPenProximity:(const uint8_t *)b {
+    BOOL enter = b[0]; int type = b[1] == 3 ? 3 : 1;   // 1 笔尖，3 橡皮擦
+    CGEventRef e = CGEventCreate(_src); CGEventSetType(e, kCGEventTabletProximity);
+    CGEventSetLocation(e, CGEventGetLocation(e));
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventVendorID, 0x05AC);
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventTabletID, 1);
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventPointerID, type);
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventDeviceID, 1);
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventSystemTabletID, 1);
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventVendorPointerType, type == 3 ? 0x080A : 0x0802);
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventVendorPointerSerialNumber, 1);
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventCapabilityMask, 0x0001 | 0x0002 | 0x0004 | 0x0040 | 0x0080 | 0x0100 | 0x0400);   // 设备号、X、Y、按键、X 倾斜、Y 倾斜、压力
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventPointerType, type);
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventEnterProximity, enter);
+    CGEventPost(kCGHIDEventTap, e); CFRelease(e);
+    _penEraser = enter && type == 3;
 }
 
 - (void)onScroll:(const uint8_t *)b {
@@ -1131,7 +1153,7 @@ static void initKeymap(void) {
             uint8_t type = h[4]; NSData *d = [NSData dataWithBytes:b length:len];
             dispatch_async(self->_inQ, ^{
                 const uint8_t *q = d.bytes; NSUInteger n = d.length;
-                switch (type) { case 10: if (n >= 8) [self onPointer:q]; break; case 11: if (n >= 5) [self onScroll:q]; break; case 12: if (n >= 3) [self onKey:q]; break; case 13: if (n >= 5) [self onRawKey:q]; break; case 23: self->_vNeedKey = YES; break; }
+                switch (type) { case 10: if (n >= 8) [self onPointer:q len:(int)n]; break; case 11: if (n >= 5) [self onScroll:q]; break; case 12: if (n >= 3) [self onKey:q]; break; case 13: if (n >= 5) [self onRawKey:q]; break; case 14: if (n >= 2) [self onPenProximity:q]; break; case 23: self->_vNeedKey = YES; break; }
             });
         }
         dispatch_async(self->_inQ, ^{ [self releaseAll]; });

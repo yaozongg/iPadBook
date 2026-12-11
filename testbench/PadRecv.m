@@ -207,6 +207,23 @@ static void colorCheck(uint8_t *img, int fx, int fy, int fw, int fh) {
     CGDisplayStreamStart(st);
 }
 
+#pragma mark - 笔测试：PENTEST=1 时模拟 iPad 发笔进入范围、带倾斜和压力的移动/按下、离开范围
+static void ctlSend(uint8_t type, const uint8_t *b, int n) { uint8_t m[64]; uint32_t L = n + 1; m[0] = L >> 24; m[1] = L >> 16; m[2] = L >> 8; m[3] = L; m[4] = type; memcpy(m + 5, b, n); send(ctlFd, m, 5 + n, 0); }
+static void penPt(int btn, int x, int y, double pr, double tx, double ty) {
+    int p = (int)(pr * 65535); int16_t a = (int16_t)(tx * 32767), c = (int16_t)(ty * 32767);
+    uint8_t b[12] = {1, btn, x >> 8, x, y >> 8, y, p >> 8, p, (uint16_t)a >> 8, (uint8_t)a, (uint16_t)c >> 8, (uint8_t)c}; ctlSend(10, b, 12);
+}
+static void penTest(void) {
+    uint8_t en[2] = {1, 1}; ctlSend(14, en, 2); usleep(100000);
+    for (int i = 0; i < 5; i++) { penPt(0, 600 + i * 20, 1500, 0, 0.5, -0.25); usleep(30000); }
+    penPt(1, 700, 1500, 0.3, 0.5, -0.25); usleep(30000);
+    for (int i = 0; i < 5; i++) { penPt(1, 700 + i * 10, 1500, 0.3 + i * 0.1, 0.5, -0.25); usleep(30000); }
+    penPt(0, 750, 1500, 0, 0.5, -0.25); usleep(100000);
+    uint8_t er[2] = {0, 1}; ctlSend(14, er, 2); usleep(50000); uint8_t e3[2] = {1, 3}; ctlSend(14, e3, 2); usleep(50000);
+    uint8_t lv[2] = {0, 3}; ctlSend(14, lv, 2);
+    fprintf(stderr, "[recv] 笔测试已发送\n");
+}
+
 #pragma mark - 无损收敛校验
 static void verify(void) {
     __block int done = 0;
@@ -240,6 +257,7 @@ int main(int argc, char **argv) {
         signal(SIGUSR1, SIG_IGN);
         dispatch_source_t sg = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_global_queue(0, 0));
         dispatch_source_set_event_handler(sg, ^{ verify(); }); dispatch_resume(sg);
+        if (getenv("PENTEST")) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ penTest(); });
         dispatch_source_t tm = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(0, 0));
         dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, 0);
         dispatch_source_set_event_handler(tm, ^{

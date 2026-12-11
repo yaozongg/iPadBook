@@ -37,6 +37,13 @@ branding/     图标与 logo（SVG 源文件、.icns、菜单栏模板图标）
 docs/         设计文档（分层感知同步）
 ```
 
+## Apple Pencil
+
+- 压感、倾斜角都会传给 Mac，按数位板笔处理（Krita、Photoshop、Affinity 等能用压感和倾斜笔刷）。
+- 落笔时向 Mac 报告"数位笔进入范围"，抬笔 1 秒后报告离开；绘画软件据此识别笔尖和橡皮擦。
+- 双击笔身跟随 iPad 设置里 Apple Pencil 的"双击"选项：切换到橡皮擦 → 笔尖/橡皮擦切换；其他 → 撤销（⌘Z）；关闭 → 不处理。可在 `padview.conf` 用 `pencildoubletap=1/2/3` 固定为橡皮擦/撤销/关闭。
+- 防误触：笔贴着屏幕或抬笔 0.6 秒内忽略手指；接触面大于 35pt 的触碰（手掌）一律忽略（`palm=0` 关闭，`palmradius=` 调阈值）。
+
 ## 工作原理（简述）
 
 - **画面**：PadHost 用私有的 `CGVirtualDisplay` 建一块虚拟屏，`CGDisplayStream` 截屏；按 128px 分块，只发变了的块（LZ4 / 无线下 LZFSE），能识别滚动和窗口移动，直接让 iPad 挪已有像素。
@@ -55,7 +62,7 @@ iPhoneOS SDK 需自行从 Xcode 获取（不随仓库分发）。
 
 ## 安装（概要）
 
-**现成的 iPad 安装包**：在 [Releases](https://github.com/yaozongg/iPadBook/releases) 下载 `PadView.ipa`（已用 `ldid` 带权限签名，需越狱或 TrollStore 安装，iPadOS 15+、A12 及以上）。
+**现成的 iPad 安装包**：在 [Releases](https://github.com/yaozongg/iPadBook/releases) 下载 `PadView.ipa`（已用 `ldid` 带权限签名，需越狱或 TrollStore 安装，iPadOS 15+；画面固定为 2732×2048，只适用于 12.9 寸 iPad Pro 第 3 代及以后）。
 
 
 1. Mac：把 `build/PadHost`、`build/MacKBD`、`build/dispctl` 放到固定位置，按 `mac/launchagents/` 里的配置装到 `~/Library/LaunchAgents/` 并加载；给 PadHost 屏幕录制权限，给 MacKBD 辅助功能权限。
