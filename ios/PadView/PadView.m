@@ -1,0 +1,961 @@
+// PadView — 满分辨率无损 120Hz 随航（iPad 端，越狱安装）
+// 接收 Mac 发来的变化块（LZ4 无损），写入 2732×2048 Metal 纹理，CADisplayLink 120Hz 呈现
+#import <UIKit/UIKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <compression.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <netinet/tcp.h>
+#import <os/log.h>
+#import <stdatomic.h>
+#import <os/lock.h>
+#import <pthread.h>
+#import <dns_sd.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <CoreVideo/CoreVideo.h>
+#import <mach/mach.h>
+#import <dlfcn.h>
+#import <arm_acle.h>
+#import <netinet6/in6.h>
+
+enum { W = 2732, H = 2048, T = 128, COLS = (W + T - 1) / T, ROWS = (H + T - 1) / T, NT = COLS * ROWS };
+static os_log_t L;
+// 实验开关：/var/jb/etc/padview.conf，每行 key=value（hud=0/1 opaque=0/1 drawables=2/3 presentnow=0/1）
+static int CONF(const char *key, int def) {
+    static NSDictionary *d;
+    if (!d) {
+        NSMutableDictionary *m = [NSMutableDictionary new];
+        NSString *t = [NSString stringWithContentsOfFile:@"/var/jb/etc/padview.conf" encoding:NSUTF8StringEncoding error:nil];
+        for (NSString *line in [t componentsSeparatedByString:@"\n"]) {
+            NSArray *kv = [line componentsSeparatedByString:@"="];
+            if (kv.count == 2) m[[kv[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]] = @([kv[1] intValue]);
+        }
+        d = m;
+    }
+    NSNumber *v = d[@(key)]; return v ? v.intValue : def;
+}
+static BOOL readAll(int fd, void *buf, size_t n);
+static uint64_t frameHash(const uint8_t *buf, size_t bpr, int w, int h);
+
+#pragma mark - 无线 UDP 接收（重组 + XOR 纠错 + 按序交付 + ACK/NACK）
+enum { UC = 1380, UG = 4, UMAX = 64 };
+typedef struct { uint32_t seq; uint32_t len; int nfrag, slot, got, done, maxIdx; uint8_t *buf, *have, *par, *parHave; double t0, lastNack, lastPkt; } UMsg;
+static UMsg gU[UMAX];
+// —— 运动层视频（UDP 7128）——
+enum { VCH = 1384, VGP = 4 };
+typedef struct { uint32_t seq; int nfrag, got; uint8_t *buf, *have, *par, *parHave; uint32_t len; double t0; } VFrag;
+static VFrag gVF[64]; static uint32_t gVNext = 1, gVSess; static BOOL gVBroken = YES;
+static VTDecompressionSessionRef gDec; static CMVideoFormatDescriptionRef gDecFmt; static CVMetalTextureCacheRef gTexCache;
+static volatile int gOX, gOY, gOW, gOH; static volatile uint32_t gORegion;   // TCP 宣布的归属矩形：HEVC 像素只写在这里面
+static uint64_t gVidFrames, gVidLost, gVidPkts2;
+static void vfFree(VFrag *f) { free(f->buf); free(f->have); free(f->par); free(f->parHave); memset(f, 0, sizeof *f); }
+static double gUNackAt[UMAX];   // 每个序号上次请求重传的时间（限频，防止重传风暴）
+static uint64_t gUFec, gUNackSent, gUPkts;
+static pthread_mutex_t gUMu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t gUNext = 1, gUHigh = 0, gUSess = 0;
+static int gUfd = -1; static struct sockaddr_storage gUPeer; static socklen_t gUPeerLen;
+static void uFree(UMsg *m) { free(m->buf); free(m->have); free(m->par); free(m->parHave); memset(m, 0, sizeof *m); }
+static void uSendCtl(uint8_t kind, const uint8_t *extra, int n, int len) {
+    if (gUfd < 0 || !gUPeerLen) return;
+    uint8_t b[1500]; uint8_t *p = b; uint32_t a = gUNext - 1;
+    *p++ = gUSess >> 24; *p++ = gUSess >> 16; *p++ = gUSess >> 8; *p++ = gUSess; *p++ = kind;
+    *p++ = a >> 24; *p++ = a >> 16; *p++ = a >> 8; *p++ = a; *p++ = n >> 8; *p++ = n;
+    if (len) memcpy(p, extra, len); p += len;
+    sendto(gUfd, b, p - b, 0, (void *)&gUPeer, gUPeerLen);
+}
+static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 → 补回
+    int lo = g * UG, hi = MIN(m->nfrag, lo + UG), miss = -1, nm = 0;
+    for (int i = lo; i < hi; i++) if (!m->have[i]) { miss = i; nm++; }
+    if (nm != 1 || !m->parHave[g]) return;
+    uint8_t rec[UC]; memcpy(rec, m->par + g * UC, UC);
+    for (int i = lo; i < hi; i++) if (i != miss) { int off = i * UC, dl = MIN(UC, (int)m->len - off); for (int b = 0; b < dl; b++) rec[b] ^= m->buf[off + b]; }
+    int off = miss * UC, dl = MIN(UC, (int)m->len - off); memcpy(m->buf + off, rec, dl);
+    m->have[miss] = 1; m->got++; gUFec++;
+}
+
+
+@interface MetalView : UIView
+@end
+@implementation MetalView
++ (Class)layerClass { return CAMetalLayer.class; }
+@end
+
+@interface VC : UIViewController <UIPointerInteractionDelegate>
+@end
+
+@implementation VC {
+    id<MTLDevice> _dev;
+    id<MTLCommandQueue> _q;
+    id<MTLTexture> _canvas;
+    CAMetalLayer *_ml;
+    CADisplayLink *_link;
+    UILabel *_hud;
+    NSMutableArray *_parts; NSCondition *_cond; NSMutableArray *_q2[2]; uint64_t _moves;
+    uint32_t _session, _gen; volatile int _ctlFd; dispatch_queue_t _sendQ;
+    CGPoint _panLast; CGPoint _scrollLast; CGPoint _vel; int _momentum;
+    atomic_int _dirty;
+    os_unfair_lock _lock; id<MTLCommandBuffer> _lastCB; id<MTLTexture> _show;
+    double _latSum, _latMax; int _latN; volatile double _showRecv;
+    double _stA, _stB, _stC; int _stN; volatile double _showCopied;   // 分段：收到→写完画布，写完→复制完成，复制完成→上屏
+    volatile BOOL _appActive; volatile int _tapFd; atomic_int _inflight;
+    BOOL _fbOnly; id<MTLRenderPipelineState> _pso;
+    volatile uint32_t _vFrame; volatile uint64_t _vHash; id<MTLBuffer> _readback; int _vOK, _vBad;
+    id<MTLTexture> _tmp, _stage[2]; id<MTLCommandBuffer> _stageCB[2]; uint64_t _stageIdx;
+    id<MTLRenderPipelineState> _vidPSO;
+    uint64_t _cursorPresents; volatile double _curRecv; double _curLatSum; int _curLatN;
+    id<MTLTexture> _curTex; int _curHX, _curHY; volatile int _curX, _curY; atomic_int _curDirty; id<MTLRenderPipelineState> _curPSO;
+    id<MTLTexture> _shows[3]; BOOL _paced; atomic_uint _seqDone, _seqShown; double _recvAt[3];   // 节拍模式：两格队列，每次刷新只显示一帧
+    atomic_uint _conns;
+    uint64_t _frames, _ticks, _presents, _bytes; CFAbsoluteTime _t0;
+}
+
+- (void)loadView { self.view = [MetalView new]; self.view.backgroundColor = UIColor.blackColor; }
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    _dev = MTLCreateSystemDefaultDevice();
+    _q = [_dev newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;   // 画布只由 GPU 读写；运动层解码画面渲染进来
+    _lock = OS_UNFAIR_LOCK_INIT;
+    _canvas = [_dev newTextureWithDescriptor:td];
+    MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+    pd.storageMode = MTLStorageModePrivate; pd.usage = MTLTextureUsageShaderRead;
+    _show = [_dev newTextureWithDescriptor:pd];
+    _paced = CONF("paced", 0); _shows[0] = _show;
+    if (_paced) { _shows[1] = [_dev newTextureWithDescriptor:pd]; _shows[2] = [_dev newTextureWithDescriptor:pd]; }   // 只有节拍模式才需要（省 44MB，减少被系统回收的风险）   // 呈现用：只由 GPU 写/读，和 CPU 写块完全隔开
+    _ml = (CAMetalLayer *)self.view.layer;
+    _ml.device = _dev; _ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    _fbOnly = CONF("fbonly", 0); _ml.framebufferOnly = _fbOnly;
+    // 私有属性实验（越狱可用）：低延迟 / 独占 / 显示同步
+    for (NSString *k in @[@"lowLatency", @"exclusiveMode", @"displaySyncEnabled", @"serverSyncEnabled"]) {
+        int def = [k isEqual:@"lowLatency"] || [k isEqual:@"exclusiveMode"] ? 1 : -1;   // 实测：两者开启 → 上屏延迟 20ms→11ms
+        int v = CONF(k.lowercaseString.UTF8String, def);
+        if (v >= 0 && [_ml respondsToSelector:NSSelectorFromString(k)]) { [_ml setValue:@(v) forKey:k]; os_log(L, "CAMetalLayer.%{public}@ = %d", k, v); }
+    }
+    if (_fbOnly) {   // 用着色器画满屏三角形代替 blit，drawable 可保持 framebufferOnly（便于系统直出）
+        NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct V { float4 p [[position]]; };\n"
+            "vertex V vs(uint i [[vertex_id]]) { float2 q = float2((i << 1) & 2, i & 2); V o; o.p = float4(q * 2.0 - 1.0, 0, 1); return o; }\n"
+            "fragment half4 fs(V in [[stage_in]], texture2d<half> t [[texture(0)]]) { return t.read(uint2(in.p.xy)); }\n";
+        NSError *err; id<MTLLibrary> lib = [_dev newLibraryWithSource:src options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        _pso = [_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!_pso) os_log(L, "pipeline failed %{public}@", err);
+    }
+    _ml.drawableSize = CGSizeMake(W, H); _ml.maximumDrawableCount = CONF("drawables", 2);   // 配合 lowLatency 双缓冲可稳 120（实测）
+    _ml.opaque = CONF("opaque", 1);
+    // 取屏幕缓冲最多等 4ms：拿不到就跳过这一帧（不用计数器，不会卡死；也不会长时间阻塞渲染线程）
+    if ([_ml respondsToSelector:NSSelectorFromString(@"drawableTimeoutSeconds")]) [_ml setValue:@(0.004) forKey:@"drawableTimeoutSeconds"];
+    _curX = -1; _curY = -1;
+    {   // 本地光标：带预乘 alpha 混合的小方块
+        NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct V { float4 p [[position]]; float2 uv; };\n"
+            "vertex V cvs(uint i [[vertex_id]], constant float4 &r [[buffer(0)]]) { float2 u = float2(i & 1, i >> 1); V o; o.uv = u; o.p = float4(mix(r.xy, r.zw, u), 0, 1); return o; }\n"
+            "fragment half4 cfs(V in [[stage_in]], texture2d<half> t [[texture(0)]]) { constexpr sampler s(filter::linear); return t.sample(s, in.uv); }\n";
+        NSError *err; id<MTLLibrary> lib = [_dev newLibraryWithSource:src options:nil error:&err];
+        MTLRenderPipelineDescriptor *cd = [MTLRenderPipelineDescriptor new];
+        cd.vertexFunction = [lib newFunctionWithName:@"cvs"]; cd.fragmentFunction = [lib newFunctionWithName:@"cfs"];
+        MTLRenderPipelineColorAttachmentDescriptor *ca = cd.colorAttachments[0];
+        ca.pixelFormat = MTLPixelFormatBGRA8Unorm; ca.blendingEnabled = YES;
+        ca.sourceRGBBlendFactor = ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        ca.destinationRGBBlendFactor = ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        _curPSO = [_dev newRenderPipelineStateWithDescriptor:cd error:&err];
+        // 运动层：解码画面（BGRA）按比例缩放画进画布的区域
+        NSString *vsrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct V { float4 p [[position]]; float2 uv; };\n"
+            "vertex V vvs(uint i [[vertex_id]]) { float2 u = float2(i & 1, i >> 1); V o; o.uv = u; o.p = float4(u.x * 2 - 1, 1 - u.y * 2, 0, 1); return o; }\n"
+            "fragment half4 vfs(V in [[stage_in]], texture2d<half> t [[texture(0)]], constant float2 &sc [[buffer(0)]]) { constexpr sampler s(filter::linear); return half4(t.sample(s, in.uv * sc).rgb, 1); }\n";
+        id<MTLLibrary> vlib = [_dev newLibraryWithSource:vsrc options:nil error:&err];
+        MTLRenderPipelineDescriptor *vd = [MTLRenderPipelineDescriptor new];
+        vd.vertexFunction = [vlib newFunctionWithName:@"vvs"]; vd.fragmentFunction = [vlib newFunctionWithName:@"vfs"];
+        vd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        _vidPSO = [_dev newRenderPipelineStateWithDescriptor:vd error:&err];
+        if (!_vidPSO) os_log(L, "video pipeline failed %{public}@", err);
+        CVMetalTextureCacheCreate(NULL, NULL, _dev, NULL, &gTexCache);
+        if (!_curPSO) os_log(L, "cursor pipeline failed %{public}@", err);
+    }
+    _ml.contentsScale = UIScreen.mainScreen.nativeScale;
+    if (CONF("colorspace", 1)) { CGColorSpaceRef p3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3); _ml.colorspace = p3; CGColorSpaceRelease(p3); }   // 像素按 Display P3 解释
+
+    _hud = [[UILabel alloc] initWithFrame:CGRectMake(12, 12, 600, 22)];
+    _hud.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
+    _hud.textColor = UIColor.greenColor; _hud.text = @"PadView 满分辨率模式 · 等待 Mac…";
+    [self.view addSubview:_hud];
+    _hud.hidden = !CONF("hud", 1);
+    UITapGestureRecognizer *t = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleHUD)];
+    t.numberOfTouchesRequired = 3; t.allowedTouchTypes = @[@(UITouchTypeDirect)]; [self.view addGestureRecognizer:t];
+
+    // 主线程：统计/HUD/惯性滚动；上屏放到专用渲染线程（主线程绝不等屏幕缓冲，避免回前台时死锁）
+    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    _link.preferredFrameRateRange = CAFrameRateRangeMake(120, 120, 120);
+    [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    NSThread *rt = [[NSThread alloc] initWithBlock:^{
+        CADisplayLink *rl = [CADisplayLink displayLinkWithTarget:self selector:@selector(renderTick:)];
+        rl.preferredFrameRateRange = CAFrameRateRangeMake(120, 120, 120);
+        [rl addToRunLoop:NSRunLoop.currentRunLoop forMode:NSRunLoopCommonModes];
+        [NSRunLoop.currentRunLoop run];
+    }];
+    rt.qualityOfService = NSQualityOfServiceUserInteractive; rt.name = @"render"; [rt start];
+    _t0 = CFAbsoluteTimeGetCurrent();
+    [NSThread detachNewThreadWithBlock:^{ [self serve]; }];
+    [self setupInput];
+    _tapFd = -1; _appActive = YES;
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { atomic_store(&self->_inflight, 0); atomic_store(&self->_dirty, 1); self->_appActive = YES; }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { self->_appActive = NO; }];
+    [NSThread detachNewThreadWithBlock:^{ [self keytapLoop]; }];
+}
+
+/// 在前台就连着 padctl（127.0.0.1:7123）：Mac 据此判断"iPad 正在显示 Mac" → 键盘触控板留给 Mac、启动 PadHost。
+/// padctl 发来 "home" → 自己退到后台（iPad 模式）
+- (void)keytapLoop {
+    while (1) {
+        BOOL want = _appActive;
+        if (want && _tapFd < 0) {
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(7123), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+            if (connect(fd, (void *)&a, sizeof a) == 0) {
+                _tapFd = fd; os_log(L, "padctl attached (front)");
+                [NSThread detachNewThreadWithBlock:^{
+                    char b[64];
+                    ssize_t r;
+                    while ((r = recv(fd, b, sizeof b - 1, 0)) > 0) {
+                        b[r] = 0;
+                        if (strstr(b, "home")) dispatch_async(dispatch_get_main_queue(), ^{
+                            os_log(L, "padctl: home → suspend");
+                            [UIApplication.sharedApplication performSelector:NSSelectorFromString(@"suspend")];
+                        });
+                    }
+                    if (self->_tapFd == fd) self->_tapFd = -1;
+                }];
+            } else close(fd);
+        } else if (!want && _tapFd >= 0) {
+            int fd = _tapFd; _tapFd = -1; shutdown(fd, SHUT_RDWR); close(fd);
+            os_log(L, "padctl released (background)");
+        }
+        usleep(50000);
+    }
+}
+
+- (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; _hud.frame = CGRectMake(12, 12, 600, 22); }
+- (void)toggleHUD { _hud.hidden = !_hud.hidden; }
+
+- (void)tick:(CADisplayLink *)l {
+    _ticks++;
+    [self momentumTick];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - _t0 >= 1) {
+        double dt = now - _t0;
+        if (atomic_load(&_conns))
+            _hud.text = [NSString stringWithFormat:@"%d×%d 无损 P3 · 画面 %.0f fps · 屏幕 %.0f Hz · %.0f MB/s · 收到→上屏 %.1f ms",
+                         W, H, _presents / dt, _ticks / dt, _bytes / dt / 1e6, _latN ? _latSum / _latN * 1000 : 0];
+        os_log(L, "frames %.0f/s, present %.0f fps, display %.0f Hz, %.0f MB/s, moves %.0f/s, recv->onscreen %.1f ms (max %.1f)", _frames / dt, _presents / dt, _ticks / dt, _bytes / dt / 1e6, _moves / dt,
+               _latN ? _latSum / _latN * 1000 : 0, _latMax * 1000);
+        if (_stN) os_log(L, "stages: recv->applied %.1f ms, applied->copied %.1f ms, copied->onscreen %.1f ms", _stA / _stN * 1000, _stB / _stN * 1000, _latN ? _stC / _latN * 1000 : 0);
+        _stA = _stB = _stC = 0; _stN = 0;
+        if (gUPkts) { pthread_mutex_lock(&gUMu); UMsg *nx = &gU[gUNext % UMAX]; int nxs = nx->seq == gUNext && nx->buf, got = nxs ? nx->got : 0, nf = nxs ? nx->nfrag : 0; uint32_t nn = gUNext, hh = gUHigh; pthread_mutex_unlock(&gUMu);
+            os_log(L, "udp pkts %.0f/s, fec-recovered %llu, nack-sent %llu, waiting seq %u (%d/%d frags) high %u", gUPkts / dt, gUFec, gUNackSent, nn, got, nf, hh); gUPkts = 0; gUFec = 0; gUNackSent = 0; }
+        os_log(L, "motion layer: video %.0f fps, lost %llu, pkts %.0f/s, owned %dx%d", gVidFrames / dt, gVidLost, gVidPkts2 / dt, gOW, gOH); gVidFrames = 0; gVidLost = 0; gVidPkts2 = 0;
+        os_log(L, "cursor-only presents %.0f/s, cursor recv->onscreen %.1f ms", _cursorPresents / dt, _curLatN ? _curLatSum / _curLatN * 1000 : 0); _cursorPresents = 0; _curLatSum = 0; _curLatN = 0;
+        _frames = _ticks = _presents = _bytes = _moves = 0; _latSum = 0; _latN = 0; _latMax = 0; _t0 = now;
+    }
+}
+
+- (void)presentTex:(id<MTLTexture>)src recv:(double)t0 drawable:(id<CAMetalDrawable>)d {
+    id<MTLCommandBuffer> cb = [_q commandBuffer];
+    if (_fbOnly && _pso) {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = d.texture; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:_pso]; [re setFragmentTexture:src atIndex:0];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [re endEncoding];
+    } else {
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
+                 toTexture:d.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+    }
+    int cx = _curX, cy = _curY; id<MTLTexture> ct = _curTex;
+    if (ct && _curPSO && cx >= 0) {   // 本地光标叠加
+        float x0 = (cx - _curHX) / (float)W * 2 - 1, y0 = 1 - (cy - _curHY) / (float)H * 2;
+        float x1 = x0 + ct.width / (float)W * 2, y1 = y0 - ct.height / (float)H * 2;
+        float r[4] = {x0, y0, x1, y1};
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = d.texture; rp.colorAttachments[0].loadAction = MTLLoadActionLoad; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:_curPSO]; [re setVertexBytes:r length:sizeof r atIndex:0]; [re setFragmentTexture:ct atIndex:0];
+        [re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4]; [re endEncoding];
+    }
+    __weak VC *ws = self;
+    double cr = _curRecv; _curRecv = 0;
+    if (cr > 0) [d addPresentedHandler:^(id<MTLDrawable> x) { VC *ss = ws; double l = x.presentedTime - cr;
+        if (ss && x.presentedTime > 0 && l > 0 && l < 1) dispatch_async(dispatch_get_main_queue(), ^{ ss->_curLatSum += l; ss->_curLatN++; }); }];
+    [d addPresentedHandler:^(id<MTLDrawable> x) {
+        double lat = x.presentedTime - t0; VC *ss = ws;
+        if (ss && t0 > 0 && x.presentedTime > 0 && lat > 0 && lat < 1) dispatch_async(dispatch_get_main_queue(), ^{ ss->_latSum += lat; ss->_latN++; if (lat > ss->_latMax) ss->_latMax = lat; });
+    }];
+    [cb presentDrawable:d];
+    [cb commit];
+    if (t0 > 0) _presents++; else _cursorPresents++;
+}
+
+- (void)renderTick:(CADisplayLink *)l {
+    if (!_appActive) return;
+    id<MTLTexture> src = _show; double recv0 = _showRecv;
+    if (_paced) {   // 每次刷新只推进一帧：落后两帧以上才跳到最新的前一帧
+        uint32_t done = atomic_load(&_seqDone), shown = atomic_load(&_seqShown);
+        if (done == shown) {   // 没有新帧但光标动了：重画当前帧
+            if (atomic_exchange(&_curDirty, 0) && shown) { id<CAMetalDrawable> d1 = [_ml nextDrawable]; if (d1) [self presentTex:_shows[shown % 3] recv:0 drawable:d1]; else atomic_store(&_curDirty, 1); }
+            return;
+        }
+        uint32_t next = done - shown >= 3 ? done - 1 : shown + 1;   // 三格队列：允许积压 1 帧不丢；落后 3 帧才跳
+        id<CAMetalDrawable> d0 = [_ml nextDrawable]; if (!d0) return;
+        atomic_store(&_seqShown, next); src = _shows[next % 3]; recv0 = _recvAt[next % 3];
+        [self presentTex:src recv:recv0 drawable:d0];
+        return;
+    }
+    BOOL cur = atomic_exchange(&_curDirty, 0), fr = atomic_exchange(&_dirty, 0);
+    if (fr || cur) {
+        id<CAMetalDrawable> d = [_ml nextDrawable];
+        if (d) [self presentTex:_show recv:(fr ? _showRecv : 0) drawable:d];   // 只有光标动：不计入画面帧统计
+        else { if (fr) atomic_store(&_dirty, 1); if (cur) atomic_store(&_curDirty, 1); }
+    }
+}
+
+static BOOL readAll(int fd, void *buf, size_t n) {
+    uint8_t *p = buf;
+    while (n) { ssize_t r = recv(fd, p, n, 0); if (r <= 0) return NO; p += r; n -= r; }
+    return YES;
+}
+static inline uint16_t g16(const uint8_t *p) { return (p[0] << 8) | p[1]; }
+static inline uint32_t g32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
+
+// —— 帧分片：每条连接每帧一份，两份到齐后按帧序应用 ——
+typedef struct { uint32_t frame; NSData *data; } Part;
+
+- (void)serve {
+    _parts = [NSMutableArray new]; _cond = [NSCondition new]; _q2[0] = [NSMutableArray new]; _q2[1] = [NSMutableArray new];
+    _ctlFd = -1; _sendQ = dispatch_queue_create("send", DISPATCH_QUEUE_SERIAL);
+    [NSThread detachNewThreadWithBlock:^{ [self applier]; }];
+    [NSThread detachNewThreadWithBlock:^{ [self udpServe]; }];
+    [NSThread detachNewThreadWithBlock:^{ [self videoServe]; }];
+    // IPv4+IPv6 双栈；SO_RECV_ANYIF 让 AWDL（awdl0，苹果点对点 Wi‑Fi）上的连接也能进来
+    int s = socket(AF_INET6, SOCK_STREAM, 0), one = 1, zero = 0;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
+    setsockopt(s, SOL_SOCKET, 0x1104 /* SO_RECV_ANYIF */, &one, sizeof one);
+    struct sockaddr_in6 a = {.sin6_len = sizeof a, .sin6_family = AF_INET6, .sin6_port = htons(7120), .sin6_addr = in6addr_any};
+    if (bind(s, (void *)&a, sizeof a) || listen(s, 4)) { os_log(L, "bind failed %d", errno); return; }
+    // 在点对点链路上广播 _padview._tcp（没有路由器时 Mac 靠它找到 iPad）。
+    // 放在独立队列：App 切后台时与 mDNSResponder 的连接会断，库内部会 sleep(1) 重试——绝不能在主线程上
+    [self bonjourRegister];
+    while (1) {
+        int fd = accept(s, NULL, NULL);
+        if (fd < 0) continue;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+        int rb = 8 << 20; setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rb, sizeof rb);
+        [NSThread detachNewThreadWithBlock:^{
+            atomic_fetch_add(&self->_conns, 1);
+            [self readLoop:fd];
+            close(fd);
+            atomic_fetch_sub(&self->_conns, 1);
+        }];
+    }
+}
+
+/// 每条连接先收 hello [u8 slot][u32 session]；新会话会让旧连接全部作废
+static DNSServiceRef gReg;
+static dispatch_queue_t gDnsQ;
+static void regCB(DNSServiceRef r, DNSServiceFlags f, DNSServiceErrorType e, const char *n, const char *t, const char *d, void *ctx) {
+    if (e) {   // 守护连接断了：在后台队列上重新注册
+        os_log(L, "bonjour error %d → re-register", e);
+        VC *vc = (__bridge VC *)ctx;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), gDnsQ, ^{ [vc bonjourRegister]; });
+    }
+}
+- (void)bonjourRegister {
+    if (!gDnsQ) gDnsQ = dispatch_queue_create("bonjour", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(gDnsQ, ^{
+        if (gReg) { DNSServiceRefDeallocate(gReg); gReg = NULL; }
+        // 点对点（AWDL）广播默认关：AWDL 会让 Wi‑Fi 芯片分时跳频，实测让局域网 UDP 成串丢包（10MB/s 时 6.1%→1.4%）
+        DNSServiceErrorType e = DNSServiceRegister(&gReg, CONF("p2p", 0) ? kDNSServiceFlagsIncludeP2P : 0, kDNSServiceInterfaceIndexAny, NULL /* 用设备自己的名字 */, "_padview._tcp",
+                                                   NULL, NULL, htons(7120), 0, NULL, regCB, (__bridge void *)self);
+        if (!e) DNSServiceSetDispatchQueue(gReg, gDnsQ); else gReg = NULL;
+        os_log(L, "bonjour register rc=%d", e);
+    });
+}
+
+
+- (void)udpServe {
+    int s = socket(AF_INET6, SOCK_DGRAM, 0), one = 1, zero = 0, rb = 8 << 20;
+    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
+    setsockopt(s, SOL_SOCKET, 0x1104 /* SO_RECV_ANYIF */, &one, sizeof one);
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rb, sizeof rb);
+    struct sockaddr_in6 a = {.sin6_len = sizeof a, .sin6_family = AF_INET6, .sin6_port = htons(7126), .sin6_addr = in6addr_any};
+    if (bind(s, (void *)&a, sizeof a)) { os_log(L, "udp bind failed %d", errno); return; }
+    gUfd = s;
+    [NSThread detachNewThreadWithBlock:^{ [self udpNackLoop]; }];
+    uint8_t b[2048];
+    while (1) {
+        struct sockaddr_storage from; socklen_t fl = sizeof from;
+        ssize_t r = recvfrom(s, b, sizeof b, 0, (void *)&from, &fl); if (r < 20) continue;
+        uint32_t sess = g32(b), seq = g32(b + 4), len = g32(b + 8); int idx = g16(b + 12), nfrag = g16(b + 14), slot = b[16] & 1, kind = b[17];
+        if (sess != _session) continue;   // 只认当前 TCP 会话
+        double now = CACurrentMediaTime();
+        pthread_mutex_lock(&gUMu);
+        gUPeer = from; gUPeerLen = fl; gUPkts++;
+        if (sess != gUSess) { for (int i = 0; i < UMAX; i++) uFree(&gU[i]); gUSess = sess; gUNext = 1; gUHigh = 0; }
+        if ((int32_t)(seq - gUNext) < 0) { pthread_mutex_unlock(&gUMu); uSendCtl(2, NULL, 0, 0); continue; }   // 已交付过：再 ACK 一次
+        if ((int32_t)(seq - gUNext) >= UMAX || len > (64u << 20) || nfrag != (int)((len + UC - 1) / UC)) { pthread_mutex_unlock(&gUMu); continue; }
+        UMsg *m = &gU[seq % UMAX];
+        if (m->seq != seq || !m->buf) { uFree(m); m->seq = seq; m->len = len; m->nfrag = nfrag; m->slot = slot; m->t0 = now;
+            int ng = (nfrag + UG - 1) / UG; m->buf = malloc(len ? len : 1); m->have = calloc(nfrag, 1); m->par = malloc((size_t)ng * UC); m->parHave = calloc(ng, 1); }
+        if ((int32_t)(seq - gUHigh) > 0) gUHigh = seq;
+        m->lastPkt = now; if (kind == 0 && idx > m->maxIdx) m->maxIdx = idx; if (kind == 1 && MIN(nfrag - 1, idx * UG + UG - 1) > m->maxIdx) m->maxIdx = MIN(nfrag - 1, idx * UG + UG - 1);
+        if (kind == 0 && idx < nfrag && !m->have[idx]) { int off = idx * UC, dl = MIN(UC, (int)len - off); if (r - 20 >= dl) { memcpy(m->buf + off, b + 20, dl); m->have[idx] = 1; m->got++; } uTryGroup(m, idx / UG); }
+        else if (kind == 1 && idx < (nfrag + UG - 1) / UG && !m->parHave[idx]) { memcpy(m->par + idx * UC, b + 20, MIN(UC, (int)r - 20)); m->parHave[idx] = 1; uTryGroup(m, idx); }
+        if (m->got >= m->nfrag) m->done = 1;
+        // 按序交付
+        int delivered = 0;
+        while (1) { UMsg *x = &gU[gUNext % UMAX]; if (x->seq != gUNext || !x->done) break;
+            NSData *d = [NSData dataWithBytes:x->buf length:x->len]; int sl = x->slot; double t0 = x->t0; uFree(x); gUNext++; delivered++;
+            _bytes += d.length;
+            [_cond lock]; if (sess == _session) { [_q2[sl] addObject:@[d, @(t0)]]; [_cond broadcast]; } [_cond unlock]; }
+        pthread_mutex_unlock(&gUMu);
+        if (delivered) uSendCtl(2, NULL, 0, 0);
+    }
+}
+- (void)udpNackLoop {   // 每 3ms 看一下：缺片且已经等了一会（或后面的已经到了）→ 请求重传
+    while (1) {
+        usleep(3000);
+        double now = CACurrentMediaTime(); uint8_t ex[1400]; int n = 0, len = 0;
+        pthread_mutex_lock(&gUMu);
+        for (uint32_t q = gUNext; (int32_t)(q - gUHigh) <= 0 && len + 6 <= (int)sizeof ex; q++) {
+            UMsg *m = &gU[q % UMAX];
+            BOOL present = m->seq == q && m->buf;
+            if (present && m->done) continue;
+            if (now - gUNackAt[q % UMAX] < 0.015) continue;          // 同一条至少隔 15ms 才再要
+            double age = present ? now - m->t0 : 1;
+            if (present && now - m->lastPkt < 0.003 && m->maxIdx < 1) continue;   // 刚开始收
+            if (!present) { if (q == gUHigh) continue;                 // 整条没收到：只有后面的已经到了才算真丢
+                gUNackAt[q % UMAX] = now;
+                ex[len++] = q >> 24; ex[len++] = q >> 16; ex[len++] = q >> 8; ex[len++] = q; ex[len++] = 0xFF; ex[len++] = 0xFF; n++; continue; }
+            int n0 = n;
+            // 只要"修不回来的缺口"：一组 = 4 数据片 + 1 校验片。组"封闭"（校验片到了，或后一组的片已到 = 校验片也丢了，或整条 15ms 无新包）后，
+            // 组内缺 1 片且有校验片 → 已被补回；否则才请求重传
+            BOOL stale = now - m->lastPkt > 0.015;
+            int ng = (m->nfrag + UG - 1) / UG;
+            for (int g = 0; g < ng && len + 6 * UG <= (int)sizeof ex; g++) {
+                int lo = g * UG, hi = MIN(m->nfrag, lo + UG), miss = 0; for (int k = lo; k < hi; k++) miss += !m->have[k];
+                if (!miss) continue;
+                BOOL closed = m->parHave[g] || m->maxIdx >= hi || stale;
+                if (!closed) continue;
+                if (miss == 1 && m->parHave[g]) continue;   // 校验片会补
+                for (int k = lo; k < hi; k++) if (!m->have[k]) { ex[len++] = q >> 24; ex[len++] = q >> 16; ex[len++] = q >> 8; ex[len++] = q; ex[len++] = k >> 8; ex[len++] = k; n++; }
+            }
+            if (n > n0) gUNackAt[q % UMAX] = now;   // 真请求了才计时
+        }
+        pthread_mutex_unlock(&gUMu);
+        if (n) { uSendCtl(3, ex, n, len); gUNackSent++; }
+    }
+}
+
+- (void)readLoop:(int)fd {
+    uint8_t h[5], hello[5];
+    if (!readAll(fd, h, 5) || h[4] != 9 || g32(h) != 6 || !readAll(fd, hello, 5)) return;
+    int slot = hello[0] & 1; uint32_t sess = g32(hello + 1);
+    [_cond lock];
+    if (sess != _session) {
+        _session = sess; _gen++;
+        for (int k = 0; k < 2; k++) [_q2[k] removeAllObjects];
+        [_cond broadcast];
+    }
+    uint32_t gen = _gen;
+    if (slot == 0) { if (_ctlFd >= 0 && _ctlFd != fd) shutdown(_ctlFd, SHUT_RDWR); _ctlFd = fd; }
+    [_cond unlock];
+    os_log(L, "mac connected slot %d session %u", slot, sess);
+    while (1) {
+        if (!readAll(fd, h, 5)) break;
+        double tr = CACurrentMediaTime();
+        uint32_t len = g32(h) - 1;
+        if (len > (64u << 20)) break;
+        NSMutableData *d = [NSMutableData dataWithLength:len];
+        if (!readAll(fd, d.mutableBytes, len)) break;
+        _bytes += len + 5;
+        if (h[4] == 20 && len >= 4) { const uint8_t *q = d.bytes; int x = g16(q), y = g16(q + 2);
+            _curX = x == 0xFFFF ? -1 : x; _curY = y; if (!_curRecv) _curRecv = CACurrentMediaTime(); atomic_store(&_curDirty, 1); continue; }
+        if (h[4] == 21 && len >= 8) { const uint8_t *q = d.bytes; int hx = g16(q), hy = g16(q + 2), w = g16(q + 4), hh = g16(q + 6);
+            if (w && hh && len >= 8 + (uint32_t)w * hh * 4) {
+                MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:hh mipmapped:NO];
+                cd.storageMode = MTLStorageModeShared; cd.usage = MTLTextureUsageShaderRead;
+                id<MTLTexture> t = [_dev newTextureWithDescriptor:cd];
+                [t replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:0 withBytes:q + 8 bytesPerRow:w * 4];
+                _curHX = hx; _curHY = hy; _curTex = t; atomic_store(&_curDirty, 1);
+            }
+            continue; }
+        if (h[4] == 22 && len >= 12) { const uint8_t *q = d.bytes; _vHash = ((uint64_t)g32(q + 4) << 32) | g32(q + 8); _vFrame = g32(q); continue; }
+        if (h[4] != 8) continue;
+        [_cond lock];
+        while (_q2[slot].count >= 1 && gen == _gen) [_cond wait];   // 背压：只排 1 帧，跟不上就让 Mac 跳帧合并
+        BOOL stale = gen != _gen;
+        if (!stale) { [_q2[slot] addObject:@[d, @(tr)]]; [_cond broadcast]; }
+        [_cond unlock];
+        if (stale) break;
+    }
+    [_cond lock];
+    if (_ctlFd == fd) _ctlFd = -1;
+    [_cond unlock];
+}
+
+
+#pragma mark - 运动层视频：接收（重组 + 纠错，不重传）/ 硬件解码 / 画进画布归属区域
+static void vTryGroup(VFrag *f, int g) {
+    int lo = g * VGP, hi = MIN(f->nfrag, lo + VGP), miss = -1, nm = 0;
+    for (int i = lo; i < hi; i++) if (!f->have[i]) { miss = i; nm++; }
+    if (nm != 1 || !f->parHave[g]) return;
+    uint8_t r[VCH]; memcpy(r, f->par + g * VCH, VCH);
+    for (int i = lo; i < hi; i++) if (i != miss) { int off = i * VCH, dl = MIN(VCH, (int)f->len - off); for (int b = 0; b < dl; b++) r[b] ^= f->buf[off + b]; }
+    int off = miss * VCH; memcpy(f->buf + off, r, MIN(VCH, (int)f->len - off)); f->have[miss] = 1; f->got++;
+}
+static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef img, CMTime pts, CMTime dur) {
+    NSData *meta = CFBridgingRelease(src);
+    if (st || !img) { gVBroken = YES; return; }
+    [(__bridge VC *)ref drawDecoded:img meta:meta];
+}
+- (void)videoServe {
+    int s = socket(AF_INET6, SOCK_DGRAM, 0), one = 1, zero = 0, rb = 8 << 20;
+    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero); setsockopt(s, SOL_SOCKET, 0x1104, &one, sizeof one); setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rb, sizeof rb);
+    struct sockaddr_in6 a = {.sin6_len = sizeof a, .sin6_family = AF_INET6, .sin6_port = htons(7128), .sin6_addr = in6addr_any};
+    if (bind(s, (void *)&a, sizeof a)) { os_log(L, "video bind failed %d", errno); return; }
+    uint8_t b[2048];
+    while (1) {
+        ssize_t r = recv(s, b, sizeof b, 0); if (r < 16) continue;
+        uint32_t sess = g32(b), seq = g32(b + 4); int idx = g16(b + 8), nfrag = g16(b + 10), kind = b[12];
+        if (sess != _session) continue;
+        gVidPkts2++;
+        if (sess != gVSess) { for (int i = 0; i < 64; i++) vfFree(&gVF[i]); gVSess = sess; gVNext = seq; gVBroken = YES; }
+        if ((int32_t)(seq - gVNext) < 0) continue;
+        if ((int32_t)(seq - gVNext) >= 64) { for (int i = 0; i < 64; i++) vfFree(&gVF[i]); gVNext = seq; gVBroken = YES; }
+        VFrag *f = &gVF[seq % 64];
+        if (f->seq != seq || !f->buf) { vfFree(f); f->seq = seq; f->nfrag = nfrag; int ng = (nfrag + VGP - 1) / VGP;
+            f->buf = calloc((size_t)nfrag * VCH, 1); f->have = calloc(nfrag, 1); f->par = malloc((size_t)ng * VCH); f->parHave = calloc(ng, 1); f->t0 = CACurrentMediaTime(); f->len = (uint32_t)nfrag * VCH; }
+        if (kind == 0 && idx < nfrag && !f->have[idx]) { memcpy(f->buf + idx * VCH, b + 16, r - 16); if (idx == nfrag - 1) f->len = idx * VCH + (uint32_t)(r - 16); f->have[idx] = 1; f->got++; vTryGroup(f, idx / VGP); }
+        else if (kind == 1 && idx < (nfrag + VGP - 1) / VGP) { memcpy(f->par + idx * VCH, b + 16, MIN(VCH, (int)r - 16)); f->parHave[idx] = 1; vTryGroup(f, idx); }
+        while (1) {   // 按序交付；前一帧缺而后面已有完整帧 → 判丢，等关键帧
+            VFrag *x = &gVF[gVNext % 64];
+            if (x->seq == gVNext && x->buf && x->got >= x->nfrag) { [self decodeVideo:x->buf len:x->len]; vfFree(x); gVNext++; continue; }
+            BOOL later = NO; for (uint32_t k = gVNext + 1; k < gVNext + 64; k++) { VFrag *y = &gVF[k % 64]; if (y->seq == k && y->buf && y->got >= y->nfrag) { later = YES; break; } }
+            if (later && (!(x->seq == gVNext && x->buf) || CACurrentMediaTime() - x->t0 > 0.03)) { vfFree(x); gVNext++; gVBroken = YES; gVidLost++; continue; }
+            break;
+        }
+    }
+}
+- (void)requestKey:(uint32_t)region {
+    static double last; double t = CACurrentMediaTime(); if (t - last < 0.1) return; last = t;
+    uint8_t m[4] = {region >> 24, region >> 16, region >> 8, region}; [self send:23 bytes:m len:4];
+}
+/// 区域帧：[u32 regionId][u16 x][u16 y][u16 w][u16 h][u16 cw][u16 ch][u8 key][u8 nps]{[u16 len][ps]}[AVCC]
+- (void)decodeVideo:(const uint8_t *)m len:(uint32_t)len {
+    uint32_t region = g32(m); BOOL key = m[16]; int nps = m[17]; const uint8_t *q = m + 18;
+    if (key && nps) {
+        const uint8_t *ps[8]; size_t pl[8]; int n = MIN(nps, 8);
+        for (int k = 0; k < nps; k++) { size_t l = g16(q); if (k < 8) { pl[k] = l; ps[k] = q + 2; } q += 2 + l; }
+        CMVideoFormatDescriptionRef fd = NULL;
+        if (!CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, n, ps, pl, 4, NULL, &fd)) {
+            if (!gDec || !gDecFmt || !CMFormatDescriptionEqual(fd, gDecFmt)) {
+                if (gDec) { VTDecompressionSessionInvalidate(gDec); CFRelease(gDec); gDec = NULL; } if (gDecFmt) CFRelease(gDecFmt);
+                gDecFmt = fd;
+                NSDictionary *attr = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA), (id)kCVPixelBufferMetalCompatibilityKey: @YES, (id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+                VTDecompressionOutputCallbackRecord cb = {decodeOut, (__bridge void *)self};
+                VTDecompressionSessionCreate(NULL, gDecFmt, NULL, (__bridge CFDictionaryRef)attr, &cb, &gDec);
+            } else CFRelease(fd);
+        }
+        gVBroken = NO;
+    } else if (key) gVBroken = NO;
+    if (gVBroken || !gDec) { [self requestKey:region]; return; }   // 缺参考帧硬解不了：等关键帧
+    NSData *meta = [NSData dataWithBytes:m length:16];
+    size_t dl = len - (q - m); CMBlockBufferRef bb = NULL; CMSampleBufferRef sb = NULL;
+    CMBlockBufferCreateWithMemoryBlock(NULL, NULL, dl, NULL, NULL, 0, dl, 0, &bb); CMBlockBufferReplaceDataBytes(q, bb, 0, dl);
+    size_t ss = dl; CMSampleBufferCreateReady(NULL, bb, gDecFmt, 1, 0, NULL, 1, &ss, &sb);
+    VTDecompressionSessionDecodeFrame(gDec, sb, 0, (void *)CFBridgingRetain(meta), NULL);
+    CFRelease(sb); CFRelease(bb);
+}
+/// 解码画面 → 按比例画进画布，裁到"这帧区域 ∩ TCP 宣布的归属矩形"；同队列复制到呈现纹理
+- (void)drawDecoded:(CVImageBufferRef)img meta:(NSData *)meta {
+    const uint8_t *m = meta.bytes; uint32_t region = g32(m);
+    int x = g16(m + 4), y = g16(m + 6), w = g16(m + 8), h = g16(m + 10), cw = g16(m + 12), ch = g16(m + 14);
+    if (region != gORegion || !gOW || !_vidPSO) return;
+    int x0 = MAX(x, gOX), y0 = MAX(y, gOY), x1 = MIN(MIN(x + w, gOX + gOW), W), y1 = MIN(MIN(y + h, gOY + gOH), H);
+    if (x1 <= x0 || y1 <= y0) return;
+    CVMetalTextureRef ct = NULL;
+    size_t tw = CVPixelBufferGetWidth(img), th = CVPixelBufferGetHeight(img);
+    if (CVMetalTextureCacheCreateTextureFromImage(NULL, gTexCache, img, NULL, MTLPixelFormatBGRA8Unorm, tw, th, 0, &ct) || !ct) return;
+    id<MTLTexture> tex = CVMetalTextureGetTexture(ct);
+    id<MTLCommandBuffer> cb = [_q commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = _canvas; rp.colorAttachments[0].loadAction = MTLLoadActionLoad; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    [re setViewport:(MTLViewport){x, y, w, h, 0, 1}];
+    [re setScissorRect:(MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}];
+    float sc[2] = {(float)cw / tw, (float)ch / th};
+    [re setRenderPipelineState:_vidPSO]; [re setFragmentTexture:tex atIndex:0]; [re setFragmentBytes:sc length:sizeof sc atIndex:0];
+    [re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4]; [re endEncoding];
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    [be copyFromTexture:_canvas sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x0, y0, 0) sourceSize:MTLSizeMake(x1 - x0, y1 - y0, 1)
+              toTexture:_show destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x0, y0, 0)];
+    [be endEncoding];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { CFRelease(ct); }];
+    [cb commit];
+    _showRecv = CACurrentMediaTime(); gVidFrames++;
+    atomic_store(&_dirty, 1);
+}
+
+- (void)applier {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    _tmp = [_dev newTextureWithDescriptor:td];
+    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+    sd.storageMode = MTLStorageModeShared; sd.usage = MTLTextureUsageShaderRead; sd.allowGPUOptimizedContents = NO;
+    _stage[0] = [_dev newTextureWithDescriptor:sd]; _stage[1] = [_dev newTextureWithDescriptor:sd];
+    while (1) {
+        NSData *a, *b; double tRecv = 0;
+        [_cond lock];
+        while (1) {
+            if (_q2[0].count && _q2[1].count) {
+                a = _q2[0][0][0]; b = _q2[1][0][0];
+                uint32_t fa = g32(a.bytes), fb = g32(b.bytes);
+                if (fa == fb) { tRecv = MIN([_q2[0][0][1] doubleValue], [_q2[1][0][1] doubleValue]); [_q2[0] removeObjectAtIndex:0]; [_q2[1] removeObjectAtIndex:0]; [_cond broadcast]; break; }
+                [_q2[fa < fb ? 0 : 1] removeObjectAtIndex:0]; [_cond broadcast];   // 帧号对不上：丢掉旧的
+                continue;
+            }
+            [_cond wait];
+        }
+        [_cond unlock];
+        // CPU 只写"中转纹理"（两格轮换），平移 / 贴块 / 复制到呈现纹理全部交给 GPU 在同一个命令里按顺序做——CPU 不等 GPU
+        int si = (int)(_stageIdx++ & 1);
+        [_stageCB[si] waitUntilCompleted];          // 这一格上次被 GPU 读完（通常早就完成）
+        id<MTLTexture> stage = _stage[si];
+        // 1) 解析平移（只在连接 0 的分片里）
+        const uint8_t *p = (const uint8_t *)a.bytes + 4;
+        int nm = *p++; const uint8_t *mv = p;
+        const uint8_t *cpy = mv + nm * 6; int ncp = g16(cpy); cpy += 2;   // 复制矩形（任意方向位移）
+        // 2) 两份分片的变化块：多线程解压，写进中转纹理的同一位置
+        // 每个分片的像素矩形数可能超过块数（一块拆成多个子矩形），按实际数量分配
+        NSData *parts[2] = {a, b}; int counts[2] = {0, 0}; const uint8_t *starts[2];
+        for (int k = 0; k < 2; k++) {
+            const uint8_t *q2 = (const uint8_t *)parts[k].bytes + 4;
+            int m = *q2++; q2 += m * 6;
+            int ncopy = g16(q2); q2 += 2 + ncopy * 12;
+            counts[k] = g16(q2); starts[k] = q2 + 2;
+        }
+        int total = counts[0] + counts[1], c0 = counts[0];
+        const uint8_t **tl = malloc(sizeof(uint8_t *) * (total ? total : 1));
+        for (int k = 0, o = 0; k < 2; k++) { const uint8_t *q2 = starts[k], *end = (const uint8_t *)parts[k].bytes + parts[k].length;
+            for (int t = 0; t < counts[k]; t++) { if (q2 + 13 > end) { counts[k] = t; break; } tl[o++] = q2; q2 += 13 + g32(q2 + 9); }
+            if (k == 0 && q2 + 12 <= end) { gOX = g16(q2); gOY = g16(q2 + 2); gOW = g16(q2 + 4); gOH = g16(q2 + 6); gORegion = g32(q2 + 8); }   // 归属矩形
+        }
+        total = counts[0] + counts[1]; c0 = counts[0];
+        uint8_t *okTile = calloc(total ? total : 1, 1);
+        dispatch_apply(total, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
+            const uint8_t *t = tl[i];
+            int x = g16(t), y = g16(t + 2), w = g16(t + 4), hh = g16(t + 6), codec = t[8];
+            uint32_t dl = g32(t + 9); const uint8_t *d = t + 13;
+            size_t raw = (size_t)w * hh * 4;
+            uint8_t buf[T * T * 4];
+            const uint8_t *px = d;
+            if (codec == 1 || codec == 2) { if (compression_decode_buffer(buf, raw, d, dl, NULL, codec == 2 ? COMPRESSION_LZFSE : COMPRESSION_LZ4_RAW) != raw) return; px = buf; }
+            [stage replaceRegion:MTLRegionMake2D(x, y, w, hh) mipmapLevel:0 withBytes:px bytesPerRow:w * 4];
+            okTile[i] = 1;
+        });
+        double tApplied = CACurrentMediaTime();
+        id<MTLCommandBuffer> cb = [_q commandBuffer];
+        if (nm) {   // 平移：画布 → tmp → 画布（分两个编码器，保证先后）
+            id<MTLBlitCommandEncoder> e1 = [cb blitCommandEncoder];
+            for (int k = 0; k < nm; k++) { const uint8_t *m6 = mv + k * 6; int x = g16(m6), w = g16(m6 + 2), dy = (int16_t)g16(m6 + 4);
+                int sy = dy > 0 ? 0 : -dy, hgt = H - abs(dy), ty = dy > 0 ? dy : 0;
+                [e1 copyFromTexture:_canvas sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, sy, 0) sourceSize:MTLSizeMake(w, hgt, 1)
+                          toTexture:_tmp destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x, ty, 0)]; }
+            [e1 endEncoding];
+            id<MTLBlitCommandEncoder> e2 = [cb blitCommandEncoder];
+            for (int k = 0; k < nm; k++) { const uint8_t *m6 = mv + k * 6; int x = g16(m6), w = g16(m6 + 2), dy = (int16_t)g16(m6 + 4);
+                int hgt = H - abs(dy), ty = dy > 0 ? dy : 0;
+                [e2 copyFromTexture:_tmp sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, ty, 0) sourceSize:MTLSizeMake(w, hgt, 1)
+                          toTexture:_canvas destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x, ty, 0)]; }
+            [e2 endEncoding];
+            _moves++;
+        }
+        if (ncp) {   // 复制矩形：先把所有源区域拷到 tmp 的目标位置，再一起贴回画布（源/目标重叠也安全）
+            id<MTLBlitCommandEncoder> e4 = [cb blitCommandEncoder];
+            for (int k = 0; k < ncp; k++) { const uint8_t *c12 = cpy + k * 12;
+                int x = g16(c12), y = g16(c12 + 2), w = g16(c12 + 4), hh = g16(c12 + 6), vx = (int16_t)g16(c12 + 8), vy = (int16_t)g16(c12 + 10);
+                if (x - vx < 0 || y - vy < 0 || x - vx + w > W || y - vy + hh > H) continue;
+                [e4 copyFromTexture:_canvas sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x - vx, y - vy, 0) sourceSize:MTLSizeMake(w, hh, 1)
+                          toTexture:_tmp destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x, y, 0)]; }
+            [e4 endEncoding];
+            id<MTLBlitCommandEncoder> e5 = [cb blitCommandEncoder];
+            for (int k = 0; k < ncp; k++) { const uint8_t *c12 = cpy + k * 12;
+                int x = g16(c12), y = g16(c12 + 2), w = g16(c12 + 4), hh = g16(c12 + 6), vx = (int16_t)g16(c12 + 8), vy = (int16_t)g16(c12 + 10);
+                if (x - vx < 0 || y - vy < 0 || x - vx + w > W || y - vy + hh > H) continue;
+                [e5 copyFromTexture:_tmp sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(w, hh, 1)
+                          toTexture:_canvas destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x, y, 0)]; }
+            [e5 endEncoding];
+        }
+        if (total) {   // 贴块：中转纹理 → 画布
+            id<MTLBlitCommandEncoder> e3 = [cb blitCommandEncoder];
+            for (int i = 0; i < total; i++) { if (!okTile[i]) continue;
+                const uint8_t *t = tl[i]; int x = g16(t), y = g16(t + 2), w = g16(t + 4), hh = g16(t + 6);
+                [e3 copyFromTexture:stage sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(w, hh, 1)
+                          toTexture:_canvas destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x, y, 0)]; }
+            [e3 endEncoding];
+        }
+        free(tl); free(okTile);
+        // 画布 → 呈现纹理（和 vsync 上屏同一个队列，GPU 按顺序执行）
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        uint32_t seq = atomic_load(&_seqDone) + 1;
+        id<MTLTexture> dst = _paced ? _shows[seq % 3] : _show;
+        [be copyFromTexture:_canvas sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
+                  toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [be endEncoding];
+        _stageCB[si] = cb;
+        uint32_t thisFrame = g32(a.bytes);
+        if (_vFrame && thisFrame == _vFrame) {   // 无损验证：把画布读回 CPU，算同样的校验和
+            if (!_readback) _readback = [_dev newBufferWithLength:(size_t)W * H * 4 options:MTLResourceStorageModeShared];
+            id<MTLBlitCommandEncoder> rb = [cb blitCommandEncoder];
+            [rb copyFromTexture:_canvas sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
+                       toBuffer:_readback destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:(NSUInteger)W * H * 4];
+            [rb endEncoding];
+            uint64_t want = _vHash; _vFrame = 0;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+                uint64_t got = frameHash(self->_readback.contents, (size_t)W * 4, W, H);
+                if (got == want) self->_vOK++; else self->_vBad++;
+                os_log(L, "VERIFY frame %u %{public}s (ok %d, bad %d)", thisFrame, got == want ? "MATCH" : "MISMATCH", self->_vOK, self->_vBad);
+            }];
+        }
+        double tr0 = tRecv;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+            double tc = CACurrentMediaTime(); self->_showCopied = tc;
+            dispatch_async(dispatch_get_main_queue(), ^{ self->_stA += tApplied - tr0; self->_stB += tc - tApplied; self->_stN++; });
+        }];
+        _recvAt[seq % 3] = tRecv;
+        if (_paced) [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { atomic_store(&self->_seqDone, seq); }];
+        else atomic_store(&_seqDone, seq);
+        [cb commit]; _lastCB = cb;
+        _showRecv = tRecv;
+        _frames++;
+        atomic_store(&_dirty, 1);
+        if (CONF("presentnow", 0)) [self renderTick:nil];   // 不等 vsync 回调，帧好了就提交（系统在下一次刷新时显示）
+    }
+}
+
+#pragma mark - 输入回传（iPad → Mac）
+// type 10 指针: [u8 src 0手指 1Pencil 2妙控板][u8 buttons][u16 x][u16 y][u16 pressure]   坐标为 2732×2048 像素
+// type 11 滚动: [i16 dx][i16 dy][u8 phase 1开始 2进行 3结束 6惯性开始 4惯性 5惯性结束]
+// type 12 按键: [u8 down][u16 HID usage]
+- (void)send:(uint8_t)type bytes:(const uint8_t *)b len:(int)n {
+    NSData *d = [NSData dataWithBytes:b length:n];
+    dispatch_async(_sendQ, ^{
+        int fd = self->_ctlFd; if (fd < 0) return;
+        uint8_t m[64]; uint32_t L2 = (uint32_t)d.length + 1;
+        m[0] = L2 >> 24; m[1] = L2 >> 16; m[2] = L2 >> 8; m[3] = L2; m[4] = type;
+        memcpy(m + 5, d.bytes, d.length);
+        send(fd, m, 5 + d.length, 0);
+    });
+}
+- (void)pointer:(int)src buttons:(int)btn at:(CGPoint)pt pressure:(double)pr {
+    CGSize v = self.view.bounds.size;
+    int x = MAX(0, MIN(W - 1, (int)lround(pt.x * W / v.width))), y = MAX(0, MIN(H - 1, (int)lround(pt.y * H / v.height)));
+    int p = (int)lround(MAX(0, MIN(1, pr)) * 65535);
+    uint8_t b[8] = {src, btn, x >> 8, x, y >> 8, y, p >> 8, p};
+    [self send:10 bytes:b len:8];
+    if (src != 0) { _curX = x; _curY = y; atomic_store(&_curDirty, 1); }   // Pencil/妙控板：光标立即在本地跟手
+}
+- (void)scrollDX:(double)dx dy:(double)dy phase:(int)ph {
+    CGSize v = self.view.bounds.size;
+    int x = (int)lround(dx * W / v.width), y = (int)lround(dy * H / v.height);
+    x = MAX(-32768, MIN(32767, x)); y = MAX(-32768, MIN(32767, y));
+    uint8_t b[5] = {(uint16_t)x >> 8, (uint8_t)x, (uint16_t)y >> 8, (uint8_t)y, ph};
+    [self send:11 bytes:b len:5];
+}
+
+- (void)setupInput {
+    UIView *v = self.view; v.multipleTouchEnabled = YES;
+    NSArray *direct = @[@(UITouchTypeDirect)];
+    UITapGestureRecognizer *t1 = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap1:)];
+    t1.allowedTouchTypes = direct; [v addGestureRecognizer:t1];
+    UITapGestureRecognizer *t2 = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap2:)];
+    t2.numberOfTouchesRequired = 2; t2.allowedTouchTypes = direct; [v addGestureRecognizer:t2];
+    // 单指按住约 0.3 秒再移动 = 按下左键拖动（拖图标/窗口/框选）；不停顿直接滑 = 滚动
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(pressDrag:)];
+    lp.minimumPressDuration = CONF("holdms", 300) / 1000.0; lp.allowableMovement = 12; lp.allowedTouchTypes = direct;
+    [v addGestureRecognizer:lp];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(fingerPan:)];
+    pan.allowedTouchTypes = direct; pan.maximumNumberOfTouches = 2; [v addGestureRecognizer:pan];
+    UIPanGestureRecognizer *sc = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(trackpadScroll:)];
+    sc.allowedTouchTypes = @[]; sc.allowedScrollTypesMask = UIScrollTypeMaskAll; [v addGestureRecognizer:sc];
+    UIHoverGestureRecognizer *hv = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)];
+    [v addGestureRecognizer:hv];
+    [v addInteraction:[[UIPointerInteraction alloc] initWithDelegate:(id)self]];
+}
+- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)i styleForRegion:(UIPointerRegion *)r { return [UIPointerStyle hiddenPointerStyle]; }
+
+- (void)tap1:(UITapGestureRecognizer *)g {
+    CGPoint p = [g locationInView:self.view];
+    [self pointer:0 buttons:0 at:p pressure:0]; [self pointer:0 buttons:1 at:p pressure:1]; [self pointer:0 buttons:0 at:p pressure:0];
+}
+- (void)pressDrag:(UILongPressGestureRecognizer *)g {
+    CGPoint p = [g locationInView:self.view];
+    switch (g.state) {
+        case UIGestureRecognizerStateBegan:     // 先把光标移过去，再按下
+            [self pointer:0 buttons:0 at:p pressure:0]; [self pointer:0 buttons:1 at:p pressure:1];
+            [self localCursorAt:p]; break;
+        case UIGestureRecognizerStateChanged:
+            [self pointer:0 buttons:1 at:p pressure:1]; [self localCursorAt:p]; break;
+        default:                                 // 松手 / 被打断：一定要抬起，避免卡住按键
+            [self pointer:0 buttons:0 at:p pressure:0]; break;
+    }
+}
+- (void)localCursorAt:(CGPoint)pt {   // 光标立刻在本地跟到手指下（看得到"抓住了"）
+    CGSize v = self.view.bounds.size;
+    _curX = MAX(0, MIN(W - 1, (int)lround(pt.x * W / v.width))); _curY = MAX(0, MIN(H - 1, (int)lround(pt.y * H / v.height)));
+    atomic_store(&_curDirty, 1);
+}
+- (void)tap2:(UITapGestureRecognizer *)g {
+    CGPoint p = [g locationInView:self.view];
+    [self pointer:0 buttons:0 at:p pressure:0]; [self pointer:0 buttons:2 at:p pressure:1]; [self pointer:0 buttons:0 at:p pressure:0];
+}
+- (void)hover:(UIHoverGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan || g.state == UIGestureRecognizerStateChanged)
+        [self pointer:2 buttons:0 at:[g locationInView:self.view] pressure:0];
+}
+- (void)handlePan:(UIPanGestureRecognizer *)g last:(CGPoint *)last {
+    CGPoint t = [g translationInView:self.view];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        _momentum = 0; *last = CGPointZero;
+        if (g.allowedTouchTypes.count) [self pointer:0 buttons:0 at:[g locationInView:self.view] pressure:0];
+        [self scrollDX:t.x dy:t.y phase:1]; *last = t;
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        [self scrollDX:t.x - last->x dy:t.y - last->y phase:2]; *last = t;
+    } else {
+        [self scrollDX:0 dy:0 phase:3];
+        CGPoint v = [g velocityInView:self.view];
+        if (hypot(v.x, v.y) > 150) { _vel = CGPointMake(v.x / 120, v.y / 120); _momentum = 1; }
+    }
+}
+- (void)fingerPan:(UIPanGestureRecognizer *)g { [self handlePan:g last:&_panLast]; }
+- (void)trackpadScroll:(UIPanGestureRecognizer *)g { [self handlePan:g last:&_scrollLast]; }
+- (void)momentumTick {   // 在 120Hz displaylink 里模拟惯性
+    if (!_momentum) return;
+    [self scrollDX:_vel.x dy:_vel.y phase:_momentum == 1 ? 6 : 4];
+    _momentum = 2;
+    _vel.x *= 0.95; _vel.y *= 0.95;
+    if (hypot(_vel.x, _vel.y) < 0.5) { [self scrollDX:0 dy:0 phase:5]; _momentum = 0; }
+}
+
+// Pencil 和妙控板点击走 touches（手势只认手指）
+- (void)touchesFor:(NSSet<UITouch *> *)ts event:(UIEvent *)e ended:(BOOL)ended {
+    for (UITouch *t in ts) {
+        if (t.type == UITouchTypePencil) {
+            NSArray *co = ended ? @[t] : [e coalescedTouchesForTouch:t] ?: @[t];
+            for (UITouch *c in co) [self pointer:1 buttons:ended ? 0 : 1 at:[c locationInView:self.view]
+                                          pressure:ended ? 0 : (c.maximumPossibleForce > 0 ? c.force / c.maximumPossibleForce : 1)];
+        } else if (t.type == UITouchTypeIndirectPointer) {
+            int b = 0;
+            if (!ended) { UIEventButtonMask m = e.buttonMask; b = (m & UIEventButtonMaskPrimary ? 1 : 0) | (m & UIEventButtonMaskSecondary ? 2 : 0); if (!b) b = 1; }
+            [self pointer:2 buttons:b at:[t locationInView:self.view] pressure:b ? 1 : 0];
+        }
+    }
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self touchesFor:t event:e ended:NO]; }
+- (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self touchesFor:t event:e ended:NO]; }
+- (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self touchesFor:t event:e ended:YES]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self touchesFor:t event:e ended:YES]; }
+
+// 键盘：原样转发 HID usage
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)viewDidAppear:(BOOL)a { [super viewDidAppear:a]; [self becomeFirstResponder]; }
+- (void)keys:(NSSet<UIPress *> *)ps down:(BOOL)down {
+    for (UIPress *p in ps) if (p.key) { uint16_t u = (uint16_t)p.key.keyCode; uint8_t b[3] = {down, u >> 8, u}; [self send:12 bytes:b len:3]; }
+}
+- (void)pressesBegan:(NSSet<UIPress *> *)p withEvent:(UIPressesEvent *)e { [self keys:p down:YES]; }
+- (void)pressesEnded:(NSSet<UIPress *> *)p withEvent:(UIPressesEvent *)e { [self keys:p down:NO]; }
+- (void)pressesCancelled:(NSSet<UIPress *> *)p withEvent:(UIPressesEvent *)e { [self keys:p down:NO]; }
+@end
+
+
+@interface App : UIResponder <UIApplicationDelegate>
+@property(nonatomic, strong) UIWindow *window;
+@end
+// 主线程看门狗：主线程 >300ms 无响应时，沿帧指针链打印它的调用栈（定位卡死）
+static uint64_t frameHash(const uint8_t *buf, size_t bpr, int w, int h) {
+    uint64_t acc = 0;
+    for (int y = 0; y < h; y++) { const uint64_t *q = (const uint64_t *)(buf + (size_t)y * bpr); uint32_t a = y, b = ~y;
+        for (int i = 0; i < w / 2; i += 2) { a = __crc32cd(a, q[i]); b = __crc32cd(b, q[i + 1]); }
+        acc = acc * 0x100000001B3ull ^ (((uint64_t)a << 32) | b); }
+    return acc;
+}
+static mach_port_t gMainThread;
+static void dumpMainStack(void) {
+    thread_suspend(gMainThread);
+    arm_thread_state64_t st; mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(gMainThread, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
+        uintptr_t pcs[24]; int n = 0;
+        pcs[n++] = (uintptr_t)__darwin_arm_thread_state64_get_pc(st);
+        pcs[n++] = (uintptr_t)__darwin_arm_thread_state64_get_lr(st);
+        uintptr_t *fp = (uintptr_t *)__darwin_arm_thread_state64_get_fp(st);
+        while (fp && n < 24) { uintptr_t ret = fp[1]; if (!ret) break; pcs[n++] = ret & 0x0000000FFFFFFFFFull; fp = (uintptr_t *)fp[0]; }
+        thread_resume(gMainThread);
+        for (int i = 0; i < n; i++) { Dl_info di; const char *sym = "?", *img = "?";
+            if (dladdr((void *)(pcs[i] & 0x0000000FFFFFFFFFull), &di)) { sym = di.dli_sname ?: "?"; img = di.dli_fname ? strrchr(di.dli_fname, '/') + 1 : "?"; }
+            os_log(L, "MAINSTACK %d %{public}s %{public}s", i, img, sym); }
+    } else thread_resume(gMainThread);
+}
+// 崩溃记录：致命信号时把信号和当前线程调用栈写进系统日志
+#include <execinfo.h>
+static void fatalHandler(int sig, siginfo_t *info, void *uc) {
+    void *bt[32]; int n = backtrace(bt, 32);
+    os_log_fault(L, "FATAL signal %d addr %p", sig, info ? info->si_addr : NULL);
+    for (int i = 0; i < n; i++) { Dl_info di; const char *sym = "?", *img = "?";
+        if (dladdr(bt[i], &di)) { sym = di.dli_sname ?: "?"; img = di.dli_fname ? strrchr(di.dli_fname, '/') + 1 : "?"; }
+        os_log_fault(L, "FATALSTACK %d %{public}s %{public}s", i, img, sym); }
+    signal(sig, SIG_DFL); raise(sig);
+}
+static void installCrashLogger(void) {
+    struct sigaction sa = {0}; sa.sa_sigaction = fatalHandler; sa.sa_flags = SA_SIGINFO;
+    int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGPIPE};
+    for (unsigned i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, NULL);
+}
+static void startMainWatchdog(void) {
+    gMainThread = mach_thread_self();
+    [NSThread detachNewThreadWithBlock:^{
+        while (1) {
+            __block volatile int pong = 0;
+            dispatch_async(dispatch_get_main_queue(), ^{ pong = 1; });
+            usleep(300000);
+            if (!pong) { os_log(L, "MAIN STALL >300ms"); dumpMainStack(); while (!pong) usleep(50000); }
+        }
+    }];
+}
+
+@implementation App
+- (BOOL)application:(UIApplication *)a didFinishLaunchingWithOptions:(NSDictionary *)o {
+    L = os_log_create("com.ipadbook.padview", "main");
+    startMainWatchdog();
+    installCrashLogger();
+    a.idleTimerDisabled = YES;
+    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.window.rootViewController = [VC new];
+    [self.window makeKeyAndVisible];
+    return YES;
+}
+@end
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass(App.class)); }
+}

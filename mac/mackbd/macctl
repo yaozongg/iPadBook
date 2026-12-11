@@ -1,0 +1,22 @@
+#!/bin/zsh
+# macctl — 无头 Mac 的 iPad 模式切换（平时由 iPad 的妙控键盘监听自动调用）
+#   pad     : Mac 模式：让 iPad 打开 PadView（显示 Mac），键鼠留给 Mac；PadHost 由 MacKBD 按需启动
+#   （平时不用调：MacKBD 跟随 iPad 前台自动切换，⌃⌥⌘I 一键来回）
+#   sidecar : 苹果原生随航（60Hz，备用）
+#   ipad|auto : 关掉以上；无外接显示器时 Mac 键鼠自动接管 iPad，有显示器时推屏幕边缘切换
+#   mac     : 全部断开，键鼠回到 Mac
+#   status  : 当前状态
+D=${0:A:h}; SC=$HOME/Documents/Scripts/SidecarLauncher; IPAD=${IPADBOOK_IPAD_NAME:-iPad}; PH=gui/$(id -u)/com.ipadbook.padhost
+note() { /usr/bin/notifyutil -p com.ipadbook.mackbd.$1; }
+sidecar_off() { $SC disconnect $IPAD >/dev/null 2>&1; true; }
+pad_on()  { touch $HOME/Documents/Scripts/padlink/host/padhost.want; launchctl print $PH >/dev/null 2>&1 || launchctl bootstrap gui/$(id -u) $HOME/Library/LaunchAgents/com.ipadbook.padhost.plist; launchctl kickstart $PH; }
+pad_off() { rm -f $HOME/Documents/Scripts/padlink/host/padhost.want; launchctl kill TERM $PH >/dev/null 2>&1; true; }
+case $1 in
+  pad)     sidecar_off; note open; echo "已请求 iPad 打开 PadView（Mac 模式）" ;;
+  sidecar) note sidecar; pad_off; $SC connect $IPAD ;;
+  ipad|auto) sidecar_off; note home; sleep 2; grep -E 'routing|external' $D/state | tr '\n' ' '; echo ;;
+  mac)     note off; pad_off; sidecar_off; echo "键鼠已回到 Mac" ;;
+  status)  cat $D/state; system_profiler SPDisplaysDataType 2>/dev/null | grep -qi 'sidecar' && echo sidecar=on || echo sidecar=off
+           pgrep -x PadHost >/dev/null && echo padhost=on || echo padhost=off ;;
+  *) echo "用法: macctl pad|sidecar|ipad|auto|mac|status"; exit 2 ;;
+esac

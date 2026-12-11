@@ -1,0 +1,29 @@
+#!/bin/zsh
+# 编译全部组件到 build/。iOS 部分需要 iPhoneOS SDK：IOS_SDK=/path/to/iPhoneOS16.5.sdk ./build.sh
+set -e
+cd ${0:A:h}; mkdir -p build
+SIGN() { codesign -s - -f -i $1 -r="designated => identifier \"$1\"" $2 2>/dev/null; }   # 固定身份签名：重编后屏幕录制/辅助功能权限不丢
+
+echo "== Mac"
+clang -fobjc-arc -O3 -Wno-deprecated-declarations -framework Foundation -framework AppKit -framework CoreGraphics -framework IOSurface \
+  -framework ApplicationServices -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Accelerate -lcompression \
+  mac/host/PadTile.m -o build/PadHost && SIGN com.ipadbook.padhost build/PadHost
+swiftc -O mac/mackbd/MacKBD.swift -o build/MacKBD && SIGN com.ipadbook.mackbd build/MacKBD
+clang -fobjc-arc -O2 -framework Foundation -framework AppKit -framework CoreGraphics -framework IOKit mac/headless/dispctl.m -o build/dispctl
+clang -fobjc-arc -O2 -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
+  -framework IOSurface -framework Accelerate -lcompression testbench/PadRecv.m -o build/PadRecv
+
+if [[ -n "$IOS_SDK" ]]; then
+  echo "== iPad"
+  IOS=(-target arm64-apple-ios15.0 -isysroot $IOS_SDK)
+  mkdir -p build/PadView.app
+  clang $IOS -mcpu=apple-a12 -fobjc-arc -O3 -framework UIKit -framework Metal -framework QuartzCore -framework CoreGraphics \
+    -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression ios/PadView/PadView.m -o build/PadView.app/PadView
+  cp ios/PadView/Info.plist ios/PadView/icons/*.png build/PadView.app/
+  clang $IOS -O2 ios/padctl/padctl.c -o build/padctl
+  clang $IOS -O2 ios/keytap/keytap.c -framework IOKit -framework CoreFoundation -o build/keytap
+  echo "（在 iPad 上用 ldid -S<ent> 签名后安装，见 README）"
+else
+  echo "== 跳过 iPad 部分（未设置 IOS_SDK）"
+fi
+ls build

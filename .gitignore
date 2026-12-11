@@ -1,0 +1,22 @@
+# 编译产物
+build/
+*.dSYM/
+*.o
+PadView.app/
+
+# 运行时日志与状态
+*.log
+*.err
+state
+state.mode
+*.want
+
+# 备份
+*.bak*
+*.orig
+
+# 苹果 SDK（授权不允许分发）
+*.sdk/
+
+# 系统文件
+.DS_Store

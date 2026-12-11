@@ -1,0 +1,5 @@
+#!/bin/zsh
+# authorized_keys forced command：只允许 macctl 的几个子命令
+set -- ${=SSH_ORIGINAL_COMMAND}
+[[ $1 == macctl ]] && shift
+case $1 in pad|sidecar|ipad|auto|mac|status) exec ${0:A:h}/macctl $1 ;; *) echo "denied"; exit 1 ;; esac
