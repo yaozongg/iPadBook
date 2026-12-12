@@ -381,7 +381,7 @@ static void vidClose(void) { int old = gVid; gVid = -1; if (old >= 0) close(old)
     int _busy; os_unfair_lock _pl; IOSurfaceRef _pending, _lastSurf; double _lastProcT; uint64_t _pendT, _curT; double _latSum, _latMax; int _latN; uint8_t _acc[NT];
     uint64_t *_HC, *_HS;
     @public CFMachPortRef _curTap; uint64_t _curHash;
-    CGEventSourceRef _src; dispatch_queue_t _inQ; int _btn, _clicks; double _tiltX, _tiltY; BOOL _penEraser; BOOL _caps; CGEventFlags _mods; BOOL _fn; uint64_t _rawKeys; CFAbsoluteTime _lastDown; CGPoint _lastDownPt;   // 当前 / iPad 现有画面的行哈希（按竖条）
+    CGEventSourceRef _src; dispatch_queue_t _inQ; int _btn, _clicks; double _tiltX, _tiltY, _zoomAcc; BOOL _penEraser; BOOL _caps; CGEventFlags _mods; BOOL _fn; uint64_t _rawKeys; CFAbsoluteTime _lastDown; CGPoint _lastDownPt;   // 当前 / iPad 现有画面的行哈希（按竖条）
     uint8_t *_sent;                 // iPad 当前持有的画面（BGRA，W*H*4）
     BOOL _sentValid[NT];
     uint8_t *_out[NT];              // 每块压缩输出缓冲
@@ -1020,6 +1020,85 @@ static void vencCB(void *ref, void *src, OSStatus st, VTEncodeInfoFlags fl, CMSa
 }
 
 
+
+#pragma mark - 多指手势 → 动作（设置在"系统设置 → iPadBook → 触控"，存于 com.ipadbook.settings 的 gestures）
+static NSString *const kGestureKeys[14] = {nil, @"pinch2", @"dtap2", @"swipe2r", @"swipe2l", @"swipe3u", @"swipe3d", @"swipe3l", @"swipe3r", @"pinch4in", @"pinch4out", @"rotate2", @"pinch3in", @"pinch3out"};
+static NSDictionary *gestureDefaults(void) {
+    return @{@"pinch2": @"zoom", @"dtap2": @"smartzoom", @"swipe2r": @"back", @"swipe2l": @"forward",
+             @"swipe3u": @"missioncontrol", @"swipe3d": @"appwindows", @"swipe3l": @"spaceright", @"swipe3r": @"spaceleft",
+             @"pinch4in": @"launchpad", @"pinch4out": @"showdesktop", @"rotate2": @"rotate", @"pinch3in": @"launchpad", @"pinch3out": @"showdesktop"};
+}
+static NSString *gestureAction(NSString *key) {
+    CFPreferencesAppSynchronize(CFSTR("com.ipadbook.settings"));   // 设置页改了立即生效
+    CFPropertyListRef en = CFPreferencesCopyAppValue(CFSTR("gesturesEnabled"), CFSTR("com.ipadbook.settings"));
+    BOOL on = !en || (CFGetTypeID(en) == CFBooleanGetTypeID() && CFBooleanGetValue(en)); if (en) CFRelease(en);
+    if (!on) return @"none";
+    NSDictionary *m = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("gestures"), CFSTR("com.ipadbook.settings")));
+    NSString *a = [m isKindOfClass:NSDictionary.class] ? m[key] : nil;
+    return [a isKindOfClass:NSString.class] && a.length ? a : gestureDefaults()[key];
+}
+/// 未公开的 CGEvent 手势：type 29，字段 110 = IOHID 事件类型（8 缩放 5 旋转 22 智能缩放 61 开始 62 结束），113 缩放量，114 旋转角度，132 阶段（1 开始 2 变化 4 结束）
+static void postTrackpadGesture(int hid, int phase, double zoom, double rot) {
+    CGEventRef e = CGEventCreate(NULL); CGEventSetType(e, 29);
+    CGEventSetIntegerValueField(e, 110, hid); if (phase) CGEventSetIntegerValueField(e, 132, phase);
+    if (zoom != 0) CGEventSetDoubleValueField(e, 113, zoom); if (rot != 0) CGEventSetDoubleValueField(e, 114, rot);
+    CGEventPost(kCGHIDEventTap, e); CFRelease(e);
+}
+/// "cmd+shift+t"、"ctrl+left"、"f11" → 按键
+static BOOL parseCombo(NSString *combo, CGKeyCode *kc, CGEventFlags *fl) {
+    static NSDictionary *keys; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = @{@"a":@0,@"s":@1,@"d":@2,@"f":@3,@"h":@4,@"g":@5,@"z":@6,@"x":@7,@"c":@8,@"v":@9,@"b":@11,@"q":@12,@"w":@13,@"e":@14,@"r":@15,@"y":@16,@"t":@17,
+                 @"1":@18,@"2":@19,@"3":@20,@"4":@21,@"6":@22,@"5":@23,@"=":@24,@"9":@25,@"7":@26,@"-":@27,@"8":@28,@"0":@29,@"]":@30,@"o":@31,@"u":@32,@"[":@33,@"i":@34,@"p":@35,
+                 @"l":@37,@"j":@38,@"'":@39,@"k":@40,@";":@41,@"\\":@42,@",":@43,@"/":@44,@"n":@45,@"m":@46,@".":@47,@"`":@50,
+                 @"return":@36,@"enter":@36,@"tab":@48,@"space":@49,@"delete":@51,@"backspace":@51,@"esc":@53,@"escape":@53,
+                 @"left":@123,@"right":@124,@"down":@125,@"up":@126,@"home":@115,@"end":@119,@"pageup":@116,@"pagedown":@121,@"forwarddelete":@117,
+                 @"f1":@122,@"f2":@120,@"f3":@99,@"f4":@118,@"f5":@96,@"f6":@97,@"f7":@98,@"f8":@100,@"f9":@101,@"f10":@109,@"f11":@103,@"f12":@111};
+    });
+    *fl = 0; BOOL have = NO;
+    for (NSString *raw in [combo.lowercaseString componentsSeparatedByString:@"+"]) {
+        NSString *p = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([p isEqual:@"cmd"] || [p isEqual:@"command"] || [p isEqual:@"⌘"]) *fl |= kCGEventFlagMaskCommand;
+        else if ([p isEqual:@"shift"] || [p isEqual:@"⇧"]) *fl |= kCGEventFlagMaskShift;
+        else if ([p isEqual:@"alt"] || [p isEqual:@"option"] || [p isEqual:@"opt"] || [p isEqual:@"⌥"]) *fl |= kCGEventFlagMaskAlternate;
+        else if ([p isEqual:@"ctrl"] || [p isEqual:@"control"] || [p isEqual:@"⌃"]) *fl |= kCGEventFlagMaskControl;
+        else if ([p isEqual:@"fn"]) *fl |= kCGEventFlagMaskSecondaryFn;
+        else if (keys[p]) { *kc = [keys[p] unsignedShortValue]; have = YES; }
+        else if (p.length) return NO;
+    }
+    if (*kc >= 123 && *kc <= 126) *fl |= kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn;   // 方向键要带这两个标志系统快捷键才认
+    return have;
+}
+static void postCombo(NSString *combo) {
+    CGKeyCode kc = 0; CGEventFlags fl = 0; if (!parseCombo(combo, &kc, &fl)) { LOG(@"手势：看不懂的快捷键 %@", combo); return; }
+    for (int down = 1; down >= 0; down--) { CGEventRef e = CGEventCreateKeyboardEvent(NULL, kc, down); CGEventSetFlags(e, fl); CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
+}
+static void runMissionControl(NSString *arg) {
+    NSTask *t = [NSTask new]; t.executableURL = [NSURL fileURLWithPath:@"/System/Applications/Mission Control.app/Contents/MacOS/Mission Control"];
+    t.arguments = arg ? @[arg] : @[]; [t launchAndReturnError:nil];
+}
+static void runDiscreteAction(NSString *a) {
+    if ([a isEqual:@"none"]) return;
+    if ([a isEqual:@"smartzoom"]) { postTrackpadGesture(61, 0, 0, 0); postTrackpadGesture(22, 0, 0, 0); postTrackpadGesture(62, 0, 0, 0); }
+    else if ([a isEqual:@"back"]) postCombo(@"cmd+[");
+    else if ([a isEqual:@"forward"]) postCombo(@"cmd+]");
+    else if ([a isEqual:@"missioncontrol"]) runMissionControl(nil);
+    else if ([a isEqual:@"appwindows"]) runMissionControl(@"2");
+    else if ([a isEqual:@"showdesktop"]) runMissionControl(@"1");
+    else if ([a isEqual:@"spaceleft"]) postCombo(@"ctrl+left");
+    else if ([a isEqual:@"spaceright"]) postCombo(@"ctrl+right");
+    else if ([a isEqual:@"launchpad"]) [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:@"/System/Applications/Launchpad.app"] configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+    else if ([a hasPrefix:@"key:"]) postCombo([a substringFromIndex:4]);
+    else if ([a hasPrefix:@"open:"]) { NSString *app = [a substringFromIndex:5];
+        NSURL *u = [app hasPrefix:@"/"] ? [NSURL fileURLWithPath:app] : [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:app];
+        if (!u) for (NSString *dir in @[@"/Applications", @"/System/Applications", @"/System/Applications/Utilities", [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]]) {
+            NSString *p = [[dir stringByAppendingPathComponent:app] stringByAppendingString:[app hasSuffix:@".app"] ? @"" : @".app"];
+            if ([NSFileManager.defaultManager fileExistsAtPath:p]) { u = [NSURL fileURLWithPath:p]; break; } }
+        if (u) [NSWorkspace.sharedWorkspace openApplicationAtURL:u configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+        else LOG(@"手势：找不到应用 %@", app); }
+    else LOG(@"手势：未知动作 %@", a);
+}
+
 #pragma mark - 输入注入（iPad → Mac 虚拟屏）
 static int16_t kUsage2Key[256];
 static void initKeymap(void) {
@@ -1075,6 +1154,32 @@ static void initKeymap(void) {
         else [self postMouse:kCGEventMouseMoved at:p button:kCGMouseButtonLeft pressure:0 tablet:tab];
     }
     _btn = btn;
+}
+
+/// 多指手势：[u8 手势][u8 阶段 0单次 1开始 2进行 3结束][i32 数值×10000]
+- (void)onGesture:(const uint8_t *)b {
+    int gid = b[0], ph = b[1]; double v = (int32_t)((uint32_t)b[2] << 24 | b[3] << 16 | b[4] << 8 | b[5]) / 10000.0;
+    if (gid < 1 || gid > 13) return;
+    NSString *a = gestureAction(kGestureKeys[gid]);
+    if (gid == 1) {   // 双指捏合：连续
+        if ([a isEqual:@"zoom"]) {
+            if (ph == 1) { postTrackpadGesture(61, 0, 0, 0); postTrackpadGesture(8, 1, 0, 0); }
+            else if (ph == 2) postTrackpadGesture(8, 2, v, 0);
+            else if (ph == 3) { postTrackpadGesture(8, 4, 0, 0); postTrackpadGesture(62, 0, 0, 0); }
+        } else if ([a isEqual:@"zoomkeys"]) {   // 不认触控板缩放的软件：每放大/缩小 25% 发一次 ⌘= / ⌘-
+            if (ph == 1) _zoomAcc = 1; else if (ph == 2) { _zoomAcc *= 1 + v;
+                while (_zoomAcc > 1.25) { postCombo(@"cmd+="); _zoomAcc /= 1.25; } while (_zoomAcc < 0.8) { postCombo(@"cmd+-"); _zoomAcc *= 1.25; } }
+        }
+    } else if (gid == 11) {   // 双指旋转：连续（iPad 顺时针为正、弧度；Mac 逆时针为正、角度）
+        if ([a isEqual:@"rotate"]) {
+            if (ph == 1) { postTrackpadGesture(61, 0, 0, 0); postTrackpadGesture(5, 1, 0, 0); }
+            else if (ph == 2) postTrackpadGesture(5, 2, 0, -v * 180 / M_PI);
+            else if (ph == 3) { postTrackpadGesture(5, 4, 0, 0); postTrackpadGesture(62, 0, 0, 0); }
+        }
+    } else if (ph == 0) {
+        LOG(@"手势 %@ → %@", kGestureKeys[gid], a);
+        dispatch_async(dispatch_get_main_queue(), ^{ runDiscreteAction(a); });
+    }
 }
 
 /// 数位笔进出范围（绘画软件靠它认出"这是笔"、以及笔尖还是橡皮擦）
@@ -1168,7 +1273,7 @@ static void initKeymap(void) {
             uint8_t type = h[4]; NSData *d = [NSData dataWithBytes:b length:len];
             dispatch_async(self->_inQ, ^{
                 const uint8_t *q = d.bytes; NSUInteger n = d.length;
-                switch (type) { case 10: if (n >= 8) [self onPointer:q len:(int)n]; break; case 11: if (n >= 5) [self onScroll:q]; break; case 12: if (n >= 3) [self onKey:q]; break; case 13: if (n >= 5) [self onRawKey:q]; break; case 14: if (n >= 2) [self onPenProximity:q]; break; case 23: self->_vNeedKey = YES; break; }
+                switch (type) { case 10: if (n >= 8) [self onPointer:q len:(int)n]; break; case 11: if (n >= 5) [self onScroll:q]; break; case 12: if (n >= 3) [self onKey:q]; break; case 13: if (n >= 5) [self onRawKey:q]; break; case 14: if (n >= 2) [self onPenProximity:q]; break; case 15: if (n >= 6) [self onGesture:q]; break; case 23: self->_vNeedKey = YES; break; }
             });
         }
         dispatch_async(self->_inQ, ^{ [self releaseAll]; });

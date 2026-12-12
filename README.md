@@ -37,6 +37,13 @@ branding/     图标与 logo（SVG 源文件、.icns、菜单栏模板图标）
 docs/         设计文档（分层感知同步）
 ```
 
+## 多指手势与系统设置
+
+- 系统设置侧栏底部多一行"iPadBook"（`build/iPadBook.prefPane` 拷到 `~/Library/PreferencePanes`），"触控"页列出全部手势，每个可选动作：缩放、智能缩放、旋转、后退/前进、调度中心、应用窗口、左右切换桌面、显示桌面、启动台、自定义快捷键、打开应用、不执行；改完立即生效。
+- 支持：双指捏合/旋转/轻点两下/快速左右扫，三指上下左右推、三指捏合/张开，四指捏合/张开。
+- 缩放、旋转、智能缩放用未公开的 CGEvent 手势事件模拟触控板（只在主显示器上生效），浏览器、照片、地图都能用。
+- iPad 的四/五指系统手势会抢走四指捏合：padctl 在 PadView 前台（Mac 模式）时把 SpringBoard 的 `SBUseSystemGestures` 关掉，离开时恢复用户原来的设置。
+
 ## Apple Pencil
 
 - 压感、倾斜角都会传给 Mac，按数位板笔处理（Krita、Photoshop、Affinity 等能用压感和倾斜笔刷）。
@@ -104,6 +111,12 @@ testbench/run.sh
 - 拔线：Mac 每 0.2 秒查看 USB 网卡的链路状态，断开后约 0.1 秒改走无线；iPad 端在系统临时把 PadView 标成"非活跃"时照常刷新，不冻屏。
 - 插线：等 USB 网卡就绪（不抢先用较慢的 usbmux），在无线还在用时把两条 USB 连接预先建好，再瞬间切换（停顿约 0–10ms）。
 - 不动手测试：iPad 上用 `testbench/ifctl.c` 开关 USB 网卡模拟插拔。
+
+## iPad 端排查工具（`ios/tools`、`ios/killwatch`）
+
+- `memtop`：按实际内存占用列出进程（曾借此查出 PadView 每帧对象不释放、几分钟涨到 1GB 被系统结束的问题）。
+- `sbgest get|on|off`：查看/开关 iPad 的多指系统手势。
+- `killwatch`：常驻记录与本项目进程相关的退出、强杀、内存回收日志（含详细级别）。
 
 ## 已知问题
 

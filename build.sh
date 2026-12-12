@@ -10,6 +10,10 @@ clang -fobjc-arc -O3 -Wno-deprecated-declarations -framework Foundation -framewo
   mac/host/PadTile.m -o build/PadHost && SIGN com.ipadbook.padhost build/PadHost
 swiftc -O mac/mackbd/MacKBD.swift -o build/MacKBD && SIGN com.ipadbook.mackbd build/MacKBD
 clang -fobjc-arc -O2 -framework Foundation -framework AppKit -framework CoreGraphics -framework IOKit mac/headless/dispctl.m -o build/dispctl
+# 系统设置面板：装到 ~/Library/PreferencePanes 后，系统设置侧栏底部出现"iPadBook"（触控页：多指手势自定义）
+mkdir -p build/iPadBook.prefPane/Contents/{MacOS,Resources}
+cp mac/prefpane/Info.plist build/iPadBook.prefPane/Contents/; cp branding/iPadBook.icns build/iPadBook.prefPane/Contents/Resources/
+clang -fobjc-arc -bundle -Wno-deprecated-declarations -framework PreferencePanes -framework AppKit mac/prefpane/iPadBookPane.m -o build/iPadBook.prefPane/Contents/MacOS/iPadBook && codesign -s - -f --deep build/iPadBook.prefPane 2>/dev/null
 clang -fobjc-arc -O2 -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
   -framework IOSurface -framework Accelerate -lcompression testbench/PadRecv.m -o build/PadRecv
 
@@ -20,7 +24,9 @@ if [[ -n "$IOS_SDK" ]]; then
   clang $IOS -mcpu=apple-a12 -fobjc-arc -O3 -framework UIKit -framework Metal -framework QuartzCore -framework CoreGraphics \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo -lcompression ios/PadView/PadView.m -o build/PadView.app/PadView
   cp ios/PadView/Info.plist ios/PadView/icons/*.png build/PadView.app/
-  clang $IOS -O2 ios/padctl/padctl.c -o build/padctl
+  clang $IOS -O2 ios/padctl/padctl.c -framework CoreFoundation -o build/padctl
+  clang $IOS -O2 ios/tools/memtop.c -o build/memtop
+  clang $IOS -O2 ios/tools/sbgest.c -framework CoreFoundation -o build/sbgest
   clang $IOS -O2 ios/keytap/keytap.c -framework IOKit -framework CoreFoundation -o build/keytap
   echo "（在 iPad 上用 ldid -S<ent> 签名后安装，见 README）"
 else

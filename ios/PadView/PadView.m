@@ -89,11 +89,13 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
     id<MTLCommandQueue> _q;
     id<MTLTexture> _canvas;
     CAMetalLayer *_ml;
-    CADisplayLink *_link;
+    CADisplayLink *_link; atomic_int _rticks;
     UILabel *_hud;
     NSMutableArray *_parts; NSCondition *_cond; NSMutableArray *_q2[2]; uint64_t _moves;
     uint32_t _session, _gen; volatile int _ctlFd; dispatch_queue_t _sendQ;
     CGPoint _panLast; CGPoint _scrollLast; CGPoint _vel; int _momentum;
+    UIPinchGestureRecognizer *_pin2; UIRotationGestureRecognizer *_rot2; UIPanGestureRecognizer *_pan2;
+    BOOL _pinching, _scrollSuppressed, _fired3, _fired4; CGFloat _lastScale, _lastRot, _spread0, _spread3; int _panMaxTouches;   // 多指手势状态
     BOOL _penDown, _penProx, _eraser; double _penUpT; int _penGen;   // Pencil：是否贴着屏幕 / 是否已告诉 Mac "笔在范围内" / 橡皮擦模式 / 抬笔时间
     atomic_int _dirty;
     os_unfair_lock _lock; id<MTLCommandBuffer> _lastCB; id<MTLTexture> _show;
@@ -215,13 +217,17 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:fg];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { self->_appActive = NO; os_log(L, "app entered background"); }];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { os_log(L, "app resign active (keep rendering while visible)"); }];
+    // 诊断：记录被结束/场景断开（"突然退回 iPad 桌面"时能看出是谁、为什么）
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) { os_log_fault(L, "EXITDIAG app will terminate"); }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UISceneDidDisconnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) { os_log_fault(L, "EXITDIAG scene disconnected"); }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil usingBlock:^(NSNotification *n) { os_log_fault(L, "EXITDIAG memory warning"); }];
     [NSThread detachNewThreadWithBlock:^{ [self keytapLoop]; }];
 }
 
 /// 在前台就连着 padctl（127.0.0.1:7123）：Mac 据此判断"iPad 正在显示 Mac" → 键盘触控板留给 Mac、启动 PadHost。
 /// padctl 发来 "home" → 自己退到后台（iPad 模式）
 - (void)keytapLoop {
-    while (1) {
+    while (1) { @autoreleasepool {   // 每轮用完的临时对象立即释放（之前不释放：每帧的数据和 GPU 命令一直堆着，几分钟涨到 1GB+，被系统结束）
         BOOL want = _appActive;
         if (want && _tapFd < 0) {
             int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -234,7 +240,7 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
                     while ((r = recv(fd, b, sizeof b - 1, 0)) > 0) {
                         b[r] = 0;
                         if (strstr(b, "home")) dispatch_async(dispatch_get_main_queue(), ^{
-                            os_log(L, "padctl: home → suspend");
+                            os_log_fault(L, "EXITDIAG padctl: home → suspend");
                             [UIApplication.sharedApplication performSelector:NSSelectorFromString(@"suspend")];
                         });
                     }
@@ -246,7 +252,7 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
             os_log(L, "padctl released (background)");
         }
         usleep(50000);
-    }
+    } }
 }
 
 - (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; _hud.frame = CGRectMake(12, 12, 600, 22); }
@@ -260,8 +266,8 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
         double dt = now - _t0;
         if (atomic_load(&_conns))
             _hud.text = [NSString stringWithFormat:@"%d×%d 无损 P3 · 画面 %.0f fps · 屏幕 %.0f Hz · %.0f MB/s · 收到→上屏 %.1f ms",
-                         W, H, _presents / dt, _ticks / dt, _bytes / dt / 1e6, _latN ? _latSum / _latN * 1000 : 0];
-        os_log(L, "frames %.0f/s, present %.0f fps, display %.0f Hz, %.0f MB/s, moves %.0f/s, recv->onscreen %.1f ms (max %.1f)", _frames / dt, _presents / dt, _ticks / dt, _bytes / dt / 1e6, _moves / dt,
+                         W, H, _presents / dt, atomic_load(&_rticks) / dt, _bytes / dt / 1e6, _latN ? _latSum / _latN * 1000 : 0];
+        os_log(L, "frames %.0f/s, present %.0f fps, display %.0f Hz, %.0f MB/s, moves %.0f/s, recv->onscreen %.1f ms (max %.1f)", _frames / dt, _presents / dt, atomic_load(&_rticks) / dt, _bytes / dt / 1e6, _moves / dt,
                _latN ? _latSum / _latN * 1000 : 0, _latMax * 1000);
         if (_stN) os_log(L, "stages: recv->applied %.1f ms, applied->copied %.1f ms, copied->onscreen %.1f ms", _stA / _stN * 1000, _stB / _stN * 1000, _latN ? _stC / _latN * 1000 : 0);
         _stA = _stB = _stC = 0; _stN = 0;
@@ -269,7 +275,7 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
             os_log(L, "udp pkts %.0f/s, fec-recovered %llu, nack-sent %llu, waiting seq %u (%d/%d frags) high %u", gUPkts / dt, gUFec, gUNackSent, nn, got, nf, hh); gUPkts = 0; gUFec = 0; gUNackSent = 0; }
         os_log(L, "motion layer: video %.0f fps, lost %llu, pkts %.0f/s, owned %dx%d", gVidFrames / dt, gVidLost, gVidPkts2 / dt, gOW, gOH); gVidFrames = 0; gVidLost = 0; gVidPkts2 = 0;
         os_log(L, "cursor-only presents %.0f/s, cursor recv->onscreen %.1f ms", _cursorPresents / dt, _curLatN ? _curLatSum / _curLatN * 1000 : 0); _cursorPresents = 0; _curLatSum = 0; _curLatN = 0;
-        _frames = _ticks = _presents = _bytes = _moves = 0; _latSum = 0; _latN = 0; _latMax = 0; _t0 = now;
+        _frames = _ticks = _presents = _bytes = _moves = 0; atomic_store(&_rticks, 0); _latSum = 0; _latN = 0; _latMax = 0; _t0 = now;
     }
 }
 
@@ -311,7 +317,9 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
     if (t0 > 0) _presents++; else _cursorPresents++;
 }
 
-- (void)renderTick:(CADisplayLink *)l {
+- (void)renderTick:(CADisplayLink *)l { @autoreleasepool { [self renderTickBody:l]; } }   // 渲染线程每秒 120 次：每帧的 GPU 对象当帧释放
+- (void)renderTickBody:(CADisplayLink *)l {
+    atomic_fetch_add(&_rticks, 1);   // 屏幕实际刷新次数（统计里的 "display Hz"）
     if (!_appActive) return;
     id<MTLTexture> src = _show; double recv0 = _showRecv;
     if (_paced) {   // 每次刷新只推进一帧：落后两帧以上才跳到最新的前一帧
@@ -361,7 +369,7 @@ typedef struct { uint32_t frame; NSData *data; } Part;
     // 在点对点链路上广播 _padview._tcp（没有路由器时 Mac 靠它找到 iPad）。
     // 放在独立队列：App 切后台时与 mDNSResponder 的连接会断，库内部会 sleep(1) 重试——绝不能在主线程上
     [self bonjourRegister];
-    while (1) {
+    while (1) { @autoreleasepool {   // 每轮用完的临时对象立即释放（之前不释放：每帧的数据和 GPU 命令一直堆着，几分钟涨到 1GB+，被系统结束）
         int fd = accept(s, NULL, NULL);
         if (fd < 0) continue;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -373,7 +381,7 @@ typedef struct { uint32_t frame; NSData *data; } Part;
             close(fd);
             atomic_fetch_sub(&self->_conns, 1);
         }];
-    }
+    } }
 }
 
 /// 每条连接先收 hello [u8 slot][u32 session]；新会话会让旧连接全部作废
@@ -409,7 +417,7 @@ static void regCB(DNSServiceRef r, DNSServiceFlags f, DNSServiceErrorType e, con
     gUfd = s;
     [NSThread detachNewThreadWithBlock:^{ [self udpNackLoop]; }];
     uint8_t b[2048];
-    while (1) {
+    while (1) { @autoreleasepool {   // 每轮用完的临时对象立即释放（之前不释放：每帧的数据和 GPU 命令一直堆着，几分钟涨到 1GB+，被系统结束）
         struct sockaddr_storage from; socklen_t fl = sizeof from;
         ssize_t r = recvfrom(s, b, sizeof b, 0, (void *)&from, &fl); if (r < 20) continue;
         uint32_t sess = g32(b), seq = g32(b + 4), len = g32(b + 8); int idx = g16(b + 12), nfrag = g16(b + 14), slot = b[16] & 1, kind = b[17];
@@ -436,11 +444,16 @@ static void regCB(DNSServiceRef r, DNSServiceFlags f, DNSServiceErrorType e, con
             [_cond lock]; if (sess == _session) { [_q2[sl] addObject:@[d, @(t0)]]; [_cond broadcast]; } [_cond unlock]; }
         pthread_mutex_unlock(&gUMu);
         if (delivered) uSendCtl(2, NULL, 0, 0);
-    }
+    } }
 }
 - (void)udpNackLoop {   // 每 3ms 看一下：缺片且已经等了一会（或后面的已经到了）→ 请求重传
-    while (1) {
-        usleep(3000);
+    uint64_t lastPkts = 0; double lastSeen = 0;
+    while (1) { @autoreleasepool {   // 每轮用完的临时对象立即释放（之前不释放：每帧的数据和 GPU 命令一直堆着，几分钟涨到 1GB+，被系统结束）
+        // UDP 无损通道默认关：没有 UDP 数据时 0.2 秒才看一次。之前空转每秒唤醒 CPU 333 次，
+        // 触发系统"唤醒过于频繁"的资源限制，PadView 约每 5 分钟被系统结束一次（表现为突然退回 iPad 桌面）
+        double tn = CACurrentMediaTime();
+        if (gUPkts != lastPkts) { lastPkts = gUPkts; lastSeen = tn; }
+        usleep(tn - lastSeen < 1.0 ? 3000 : 200000);
         double now = CACurrentMediaTime(); uint8_t ex[1400]; int n = 0, len = 0;
         pthread_mutex_lock(&gUMu);
         for (uint32_t q = gUNext; (int32_t)(q - gUHigh) <= 0 && len + 6 <= (int)sizeof ex; q++) {
@@ -470,7 +483,7 @@ static void regCB(DNSServiceRef r, DNSServiceFlags f, DNSServiceErrorType e, con
         }
         pthread_mutex_unlock(&gUMu);
         if (n) { uSendCtl(3, ex, n, len); gUNackSent++; }
-    }
+    } }
 }
 
 - (void)readLoop:(int)fd {
@@ -487,7 +500,7 @@ static void regCB(DNSServiceRef r, DNSServiceFlags f, DNSServiceErrorType e, con
     if (slot == 0) { if (_ctlFd >= 0 && _ctlFd != fd) shutdown(_ctlFd, SHUT_RDWR); _ctlFd = fd; }
     [_cond unlock];
     os_log(L, "mac connected slot %d session %u", slot, sess);
-    while (1) {
+    while (1) { @autoreleasepool {   // 每轮用完的临时对象立即释放（之前不释放：每帧的数据和 GPU 命令一直堆着，几分钟涨到 1GB+，被系统结束）
         if (!readAll(fd, h, 5)) break;
         double tr = CACurrentMediaTime();
         uint32_t len = g32(h) - 1;
@@ -514,7 +527,7 @@ static void regCB(DNSServiceRef r, DNSServiceFlags f, DNSServiceErrorType e, con
         if (!stale) { [_q2[slot] addObject:@[d, @(tr)]]; [_cond broadcast]; }
         [_cond unlock];
         if (stale) break;
-    }
+    } }
     [_cond lock];
     if (_ctlFd == fd) _ctlFd = -1;
     [_cond unlock];
@@ -541,7 +554,7 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
     struct sockaddr_in6 a = {.sin6_len = sizeof a, .sin6_family = AF_INET6, .sin6_port = htons(7128), .sin6_addr = in6addr_any};
     if (bind(s, (void *)&a, sizeof a)) { os_log(L, "video bind failed %d", errno); return; }
     uint8_t b[2048];
-    while (1) {
+    while (1) { @autoreleasepool {   // 每轮用完的临时对象立即释放（之前不释放：每帧的数据和 GPU 命令一直堆着，几分钟涨到 1GB+，被系统结束）
         ssize_t r = recv(s, b, sizeof b, 0); if (r < 16) continue;
         uint32_t sess = g32(b), seq = g32(b + 4); int idx = g16(b + 8), nfrag = g16(b + 10), kind = b[12];
         if (sess != _session) continue;
@@ -561,7 +574,7 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
             if (later && (!(x->seq == gVNext && x->buf) || CACurrentMediaTime() - x->t0 > 0.03)) { vfFree(x); gVNext++; gVBroken = YES; gVidLost++; continue; }
             break;
         }
-    }
+    } }
 }
 - (void)requestKey:(uint32_t)region {
     static double last; double t = CACurrentMediaTime(); if (t - last < 0.1) return; last = t;
@@ -630,7 +643,7 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
     MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
     sd.storageMode = MTLStorageModeShared; sd.usage = MTLTextureUsageShaderRead; sd.allowGPUOptimizedContents = NO;
     _stage[0] = [_dev newTextureWithDescriptor:sd]; _stage[1] = [_dev newTextureWithDescriptor:sd];
-    while (1) {
+    while (1) { @autoreleasepool {   // 每轮用完的临时对象立即释放（之前不释放：每帧的数据和 GPU 命令一直堆着，几分钟涨到 1GB+，被系统结束）
         NSData *a, *b; double tRecv = 0;
         [_cond lock];
         while (1) {
@@ -757,7 +770,7 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
         _frames++;
         atomic_store(&_dirty, 1);
         if (CONF("presentnow", 0)) [self renderTick:nil];   // 不等 vsync 回调，帧好了就提交（系统在下一次刷新时显示）
-    }
+    } }
 }
 
 #pragma mark - 输入回传（iPad → Mac）
@@ -766,6 +779,8 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
 // type 12 按键: [u8 down][u16 HID usage]
 // type 10 来自 Pencil 时多 4 字节: [i16 tiltX][i16 tiltY]（-32767..32767，对应 -1..1）
 // type 14 笔进出范围: [u8 1进入 0离开][u8 1笔尖 3橡皮擦]
+// type 15 多指手势: [u8 手势][u8 阶段 0单次 1开始 2进行 3结束][i32 数值×10000]  手势: 1双指捏合 2双指轻点两下 3双指右扫 4双指左扫
+//         5三指上推 6三指下推 7三指左扫 8三指右扫 9四指捏合 10四指张开 11双指旋转 12三指捏合 13三指张开（Mac 按"系统设置 → iPadBook → 触控"里的设置执行）
 - (void)send:(uint8_t)type bytes:(const uint8_t *)b len:(int)n {
     NSData *d = [NSData dataWithBytes:b length:n];
     dispatch_async(_sendQ, ^{
@@ -801,12 +816,23 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
     t1.allowedTouchTypes = direct; t1.delegate = (id)self; [v addGestureRecognizer:t1];
     UITapGestureRecognizer *t2 = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap2:)];
     t2.numberOfTouchesRequired = 2; t2.allowedTouchTypes = direct; t2.delegate = (id)self; [v addGestureRecognizer:t2];
+    if (CONF("gestures", 1)) {   // 多指手势（具体做什么由 Mac 端设置决定）
+        UITapGestureRecognizer *dt2 = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dtap2:)];
+        dt2.numberOfTouchesRequired = 2; dt2.numberOfTapsRequired = 2; dt2.allowedTouchTypes = direct; dt2.delegate = (id)self; [v addGestureRecognizer:dt2];
+        [t2 requireGestureRecognizerToFail:dt2];   // 双指轻点一下 = 右键；轻点两下 = 智能缩放
+        _pin2 = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(pinch2:)]; _pin2.delegate = (id)self; [v addGestureRecognizer:_pin2];
+        _rot2 = [[UIRotationGestureRecognizer alloc] initWithTarget:self action:@selector(rotate2:)]; _rot2.delegate = (id)self; [v addGestureRecognizer:_rot2];
+        UIPanGestureRecognizer *p3 = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan3:)];
+        p3.minimumNumberOfTouches = 3; p3.maximumNumberOfTouches = 3; p3.allowedTouchTypes = direct; p3.delegate = (id)self; [v addGestureRecognizer:p3];
+        UIPanGestureRecognizer *p4 = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan4:)];
+        p4.minimumNumberOfTouches = 4; p4.maximumNumberOfTouches = 5; p4.allowedTouchTypes = direct; p4.delegate = (id)self; [v addGestureRecognizer:p4];
+    }
     // 单指按住约 0.3 秒再移动 = 按下左键拖动（拖图标/窗口/框选）；不停顿直接滑 = 滚动
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(pressDrag:)];
     lp.minimumPressDuration = CONF("holdms", 300) / 1000.0; lp.allowableMovement = 12; lp.allowedTouchTypes = direct; lp.delegate = (id)self;
     [v addGestureRecognizer:lp];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(fingerPan:)];
-    pan.allowedTouchTypes = direct; pan.maximumNumberOfTouches = 2; pan.delegate = (id)self; [v addGestureRecognizer:pan];
+    pan.allowedTouchTypes = direct; pan.maximumNumberOfTouches = 2; pan.delegate = (id)self; [v addGestureRecognizer:pan]; _pan2 = pan;
     UIPanGestureRecognizer *sc = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(trackpadScroll:)];
     sc.allowedTouchTypes = @[]; sc.allowedScrollTypesMask = UIScrollTypeMaskAll; [v addGestureRecognizer:sc];
     UIHoverGestureRecognizer *hv = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)];
@@ -815,6 +841,72 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
     UIPencilInteraction *pi = [UIPencilInteraction new]; pi.delegate = (id)self; [v addInteraction:pi];   // 双击笔身
 }
 /// 防误触：笔贴着屏幕、或刚抬笔不到 0.6 秒时，手指和手掌都不算操作；接触面很大的（手掌）任何时候都不算
+#pragma mark - 多指手势
+- (void)sendGesture:(int)gid phase:(int)ph value:(double)v {
+    int32_t x = (int32_t)lround(v * 10000);
+    uint8_t b[6] = {gid, ph, (uint32_t)x >> 24, (uint32_t)x >> 16, (uint32_t)x >> 8, (uint32_t)x};
+    [self send:15 bytes:b len:6];
+}
+/// 捏合/旋转/滚动可以同时识别（和触控板一样）；三、四指手势也要能在双指滚动已经开始后接手
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
+    NSArray *multi = @[[UIPinchGestureRecognizer class], [UIRotationGestureRecognizer class], [UIPanGestureRecognizer class]];
+    BOOL ma = NO, mb = NO; for (Class c in multi) { ma |= [a isKindOfClass:c]; mb |= [b isKindOfClass:c]; }
+    return ma && mb;
+}
+- (void)stopScrollForGesture {   // 多指手势一开始，双指滚动就停（避免一边缩放一边乱滚）
+    if (!_scrollSuppressed && _pan2.state == UIGestureRecognizerStateChanged) [self scrollDX:0 dy:0 phase:3];
+    _scrollSuppressed = YES; _momentum = 0;
+}
+- (void)pinch2:(UIPinchGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        _lastScale = 1; _pinching = NO;
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        if (!_pinching && fabs(g.scale - 1) < 0.04) return;   // 小于 4% 的变化当成滚动，不算捏合
+        if (!_pinching) { _pinching = YES; [self stopScrollForGesture];
+            [self pointer:0 buttons:0 at:[g locationInView:self.view] pressure:0];   // 光标移到两指中间：缩放以这里为中心
+            [self sendGesture:1 phase:1 value:0]; _lastScale = g.scale; return; }
+        [self sendGesture:1 phase:2 value:g.scale / _lastScale - 1]; _lastScale = g.scale;
+    } else if (_pinching) { [self sendGesture:1 phase:3 value:0]; _pinching = NO; }
+}
+- (void)rotate2:(UIRotationGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) _lastRot = 0;
+    else if (g.state == UIGestureRecognizerStateChanged) {
+        if (fabs(g.rotation) < 0.15 && _lastRot == 0) return;   // 转过约 9° 才算旋转
+        if (_lastRot == 0) { [self stopScrollForGesture]; [self sendGesture:11 phase:1 value:0]; _lastRot = g.rotation; return; }
+        [self sendGesture:11 phase:2 value:g.rotation - _lastRot]; _lastRot = g.rotation;
+    } else if (_lastRot != 0) { [self sendGesture:11 phase:3 value:0]; _lastRot = 0; }
+}
+- (void)dtap2:(UITapGestureRecognizer *)g {
+    [self pointer:0 buttons:0 at:[g locationInView:self.view] pressure:0];
+    [self sendGesture:2 phase:0 value:0];
+}
+static CGFloat touchSpread(UIPanGestureRecognizer *g, UIView *v) {   // 各手指到中心的平均距离
+    NSUInteger n = g.numberOfTouches; if (!n) return 0;
+    CGPoint c = CGPointZero; for (NSUInteger i = 0; i < n; i++) { CGPoint p = [g locationOfTouch:i inView:v]; c.x += p.x / n; c.y += p.y / n; }
+    CGFloat d = 0; for (NSUInteger i = 0; i < n; i++) { CGPoint p = [g locationOfTouch:i inView:v]; d += hypot(p.x - c.x, p.y - c.y) / n; }
+    return d;
+}
+- (void)pan3:(UIPanGestureRecognizer *)g {   // 三指：整体移动超过 80pt = 推/扫；手指间距缩到 75% / 张到 135% = 捏合/张开。哪个先到算哪个，每次只触发一个
+    if (g.state == UIGestureRecognizerStateBegan) { _fired3 = NO; _spread3 = touchSpread(g, self.view); [self stopScrollForGesture]; return; }
+    if (g.state != UIGestureRecognizerStateChanged || _fired3 || g.numberOfTouches < 3) return;
+    CGFloat d = touchSpread(g, self.view);
+    if (_spread3 > 0 && d / _spread3 < 0.75) { [self sendGesture:12 phase:0 value:0]; _fired3 = YES; return; }
+    if (_spread3 > 0 && d / _spread3 > 1.35) { [self sendGesture:13 phase:0 value:0]; _fired3 = YES; return; }
+    CGPoint t = [g translationInView:self.view];
+    if (hypot(t.x, t.y) < 80) return;
+    int gid = fabs(t.y) > fabs(t.x) ? (t.y < 0 ? 5 : 6) : (t.x < 0 ? 7 : 8);
+    [self sendGesture:gid phase:0 value:0]; _fired3 = YES;
+}
+- (void)pan4:(UIPanGestureRecognizer *)g {   // 四指：手指间距缩小到 75% = 捏合，张开到 135% = 张开
+    NSUInteger n = g.numberOfTouches; if (n < 4) { if (g.state >= UIGestureRecognizerStateEnded) _fired4 = NO; return; }
+    CGPoint c = CGPointZero; for (NSUInteger i = 0; i < n; i++) { CGPoint p = [g locationOfTouch:i inView:self.view]; c.x += p.x / n; c.y += p.y / n; }
+    CGFloat d = 0; for (NSUInteger i = 0; i < n; i++) { CGPoint p = [g locationOfTouch:i inView:self.view]; d += hypot(p.x - c.x, p.y - c.y) / n; }
+    if (g.state == UIGestureRecognizerStateBegan) { _spread0 = d; _fired4 = NO; [self stopScrollForGesture]; return; }
+    if (_fired4 || _spread0 <= 0) return;
+    if (d / _spread0 < 0.75) { [self sendGesture:9 phase:0 value:0]; _fired4 = YES; }
+    else if (d / _spread0 > 1.35) { [self sendGesture:10 phase:0 value:0]; _fired4 = YES; }
+}
+
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t {
     if (t.type != UITouchTypeDirect) return YES;
     if (CONF("palm", 1) == 0) return YES;
@@ -881,7 +973,19 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
         if (hypot(v.x, v.y) > 150) { _vel = CGPointMake(v.x / 120, v.y / 120); _momentum = 1; }
     }
 }
-- (void)fingerPan:(UIPanGestureRecognizer *)g { [self handlePan:g last:&_panLast]; }
+- (void)fingerPan:(UIPanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) { _scrollSuppressed = NO; _panMaxTouches = 0; }
+    _panMaxTouches = MAX(_panMaxTouches, (int)g.numberOfTouches);
+    if (g.numberOfTouches > 2) [self stopScrollForGesture];
+    if (_scrollSuppressed) { if (g.state >= UIGestureRecognizerStateEnded) _scrollSuppressed = NO; return; }
+    if (g.state == UIGestureRecognizerStateEnded && _panMaxTouches == 2 && CONF("gestures", 1)) {   // 双指快速横扫（大半屏、很快、基本水平）= 后退 / 前进
+        CGPoint t = [g translationInView:self.view], v = [g velocityInView:self.view];
+        if (fabs(t.x) > self.view.bounds.size.width * 0.25 && fabs(t.y) < fabs(t.x) * 0.35 && fabs(v.x) > 700) {
+            [self handlePan:g last:&_panLast]; _momentum = 0; [self sendGesture:t.x > 0 ? 3 : 4 phase:0 value:0]; return;
+        }
+    }
+    [self handlePan:g last:&_panLast];
+}
 - (void)trackpadScroll:(UIPanGestureRecognizer *)g { [self handlePan:g last:&_scrollLast]; }
 - (void)momentumTick {   // 在 120Hz displaylink 里模拟惯性
     if (!_momentum) return;
@@ -979,18 +1083,24 @@ static void installCrashLogger(void) {
 static void startMainWatchdog(void) {
     gMainThread = mach_thread_self();
     [NSThread detachNewThreadWithBlock:^{
-        while (1) {
+        while (1) { @autoreleasepool {   // 每轮用完的临时对象立即释放（之前不释放：每帧的数据和 GPU 命令一直堆着，几分钟涨到 1GB+，被系统结束）
             __block volatile int pong = 0;
             dispatch_async(dispatch_get_main_queue(), ^{ pong = 1; });
             usleep(300000);
             if (!pong) { os_log(L, "MAIN STALL >300ms"); dumpMainStack(); while (!pong) usleep(50000); }
-        }
+        } }
     }];
 }
 
 @implementation App
 - (BOOL)application:(UIApplication *)a didFinishLaunchingWithOptions:(NSDictionary *)o {
     L = os_log_create("com.ipadbook.padview", "main");
+    {   // 关掉系统对本进程的"CPU 唤醒次数"监控（120Hz 上屏 + 网络线程本来就会频繁唤醒；越狱下以 root 能力生效）
+        struct { uint32_t wm_flags; int32_t wm_rate; } wm = {0x02 /* WAKEMON_DISABLE */, 0};
+        extern int proc_rlimit_control(pid_t pid, int flavor, void *arg);
+        int r = proc_rlimit_control(getpid(), 0x1 /* RLIMIT_WAKEUPS_MONITOR */, &wm);
+        os_log(L, "wakeups monitor disable: %d", r);
+    }
     startMainWatchdog();
     installCrashLogger();
     a.idleTimerDisabled = YES;

@@ -213,6 +213,14 @@ static void penPt(int btn, int x, int y, double pr, double tx, double ty) {
     int p = (int)(pr * 65535); int16_t a = (int16_t)(tx * 32767), c = (int16_t)(ty * 32767);
     uint8_t b[12] = {1, btn, x >> 8, x, y >> 8, y, p >> 8, p, (uint16_t)a >> 8, (uint8_t)a, (uint16_t)c >> 8, (uint8_t)c}; ctlSend(10, b, 12);
 }
+static void gestSend(int g, int ph, double v) { int32_t x = (int32_t)(v * 10000); uint8_t b[6] = {g, ph, (uint32_t)x >> 24, (uint32_t)x >> 16, (uint32_t)x >> 8, (uint32_t)x}; ctlSend(15, b, 6); usleep(20000); }
+static void gestTest(void) {   // GESTTEST=1：光标移到屏幕中间，再发捏合、旋转、双指轻点两下、双指右扫（后退）
+    if (!getenv("NOMOVE")) { uint8_t mv[8] = {0, 0, 1366 >> 8, 1366 & 255, 1024 >> 8, 1024 & 255, 0, 0}; ctlSend(10, mv, 8); } usleep(200000);
+    gestSend(1, 1, 0); for (int i = 0; i < 5; i++) gestSend(1, 2, 0.04); gestSend(1, 3, 0); usleep(300000);
+    gestSend(11, 1, 0); for (int i = 0; i < 3; i++) gestSend(11, 2, 0.1); gestSend(11, 3, 0); usleep(300000);
+    gestSend(2, 0, 0); usleep(300000); gestSend(3, 0, 0); usleep(300000);
+    fprintf(stderr, "[recv] 手势测试已发送\n");
+}
 static void penTest(void) {
     uint8_t en[2] = {1, 1}; ctlSend(14, en, 2); usleep(100000);
     for (int i = 0; i < 5; i++) { penPt(0, 600 + i * 20, 1500, 0, 0.5, -0.25); usleep(30000); }
@@ -257,6 +265,7 @@ int main(int argc, char **argv) {
         signal(SIGUSR1, SIG_IGN);
         dispatch_source_t sg = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_global_queue(0, 0));
         dispatch_source_set_event_handler(sg, ^{ verify(); }); dispatch_resume(sg);
+        if (getenv("GESTTEST")) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ gestTest(); });
         if (getenv("PENTEST")) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ penTest(); });
         dispatch_source_t tm = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(0, 0));
         dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, 0);

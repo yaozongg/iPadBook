@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <sys/wait.h>
 #include <sys/sysctl.h>
+#include <CoreFoundation/CoreFoundation.h>
 extern char **environ;
 #define MAXC 8
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -34,9 +35,28 @@ static void broadcast(void) {   // 调用者持锁
 #define FRONT_FILE "/var/jb/var/run/padctl.front"
 static int deliberate = 0;   // Mac 主动要求 home → 离开前台是预期的
 static void saveFront(void) { FILE *f = fopen(FRONT_FILE, "w"); if (f) { fprintf(f, "%d %d\n", front, deliberate); fclose(f); } }
+/// iPad 的多指系统手势（四/五指捏合回主屏等，"设置 → 多任务与手势"里的开关 = SpringBoard 的 SBUseSystemGestures）：
+/// PadView 在前台（Mac 模式）时关掉，免得四指捏合把 Mac 模式切回 iPad；离开时恢复成用户原来的设置
+#define SBGEST_FILE "/var/jb/var/run/padctl.sbgest"   // 存用户原来的值：u 未设置 / 1 开 / 0 关
+static void sysGestures(int macMode) {
+    CFStringRef key = CFSTR("SBUseSystemGestures"), dom = CFSTR("com.apple.springboard"), user = CFSTR("mobile");
+    if (macMode) {
+        if (access(SBGEST_FILE, F_OK) != 0) {   // 只在第一次关时记下原值
+            CFPropertyListRef x = CFPreferencesCopyValue(key, dom, user, kCFPreferencesAnyHost);
+            FILE *f = fopen(SBGEST_FILE, "w"); if (f) { fputs(!x ? "u" : CFBooleanGetValue(x) ? "1" : "0", f); fclose(f); } if (x) CFRelease(x);
+        }
+        CFPreferencesSetValue(key, kCFBooleanFalse, dom, user, kCFPreferencesAnyHost);
+        logf_("iPad 多指系统手势：关（Mac 模式）");
+    } else {
+        char o = 'u'; FILE *f = fopen(SBGEST_FILE, "r"); if (!f) return; o = fgetc(f); fclose(f);
+        CFPreferencesSetValue(key, o == 'u' ? NULL : o == '1' ? kCFBooleanTrue : kCFBooleanFalse, dom, user, kCFPreferencesAnyHost);
+        unlink(SBGEST_FILE); logf_("iPad 多指系统手势：恢复原设置（%s）", o == 'u' ? "默认" : o == '1' ? "开" : "关");
+    }
+    CFPreferencesSynchronize(dom, user, kCFPreferencesAnyHost);
+}
 static void setFront(int f) {
     pthread_mutex_lock(&mu);
-    if (front != f) { front = f; logf_("PadView %s", f ? "前台 → Mac 模式" : "离开前台 → iPad 模式"); broadcast(); saveFront(); }
+    if (front != f) { front = f; logf_("PadView %s", f ? "前台 → Mac 模式" : "离开前台 → iPad 模式"); broadcast(); saveFront(); sysGestures(f); }
     pthread_mutex_unlock(&mu);
 }
 static int listenOn(int v6, int port) {
