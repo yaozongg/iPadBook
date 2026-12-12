@@ -208,8 +208,13 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
     [NSThread detachNewThreadWithBlock:^{ [self serve]; }];
     [self setupInput];
     _tapFd = -1; _appActive = YES;
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { atomic_store(&self->_inflight, 0); atomic_store(&self->_dirty, 1); self->_appActive = YES; }];
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { self->_appActive = NO; }];
+    // 只有真正退到后台才停止上屏。系统有时会把还显示在屏幕上的 PadView 临时标成"非活跃"
+    // （例如拔掉 USB 线时的 keyboardSuppression），这时必须照常刷新，否则画面会冻住直到重新激活
+    void (^fg)(NSNotification *) = ^(NSNotification *n) { atomic_store(&self->_inflight, 0); atomic_store(&self->_dirty, 1); self->_appActive = YES; os_log(L, "app %{public}@", n.name); };
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:fg];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:fg];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { self->_appActive = NO; os_log(L, "app entered background"); }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { os_log(L, "app resign active (keep rendering while visible)"); }];
     [NSThread detachNewThreadWithBlock:^{ [self keytapLoop]; }];
 }
 

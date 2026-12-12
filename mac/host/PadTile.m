@@ -141,6 +141,19 @@ static void browseAllCB(DNSServiceRef r, DNSServiceFlags f, uint32_t ifi, DNSSer
     BrowseCtx *x = c; if (e || !(f & kDNSServiceFlagsAdd) || x->n >= 16) return;
     Found *F = &x->f[x->n++]; strlcpy(F->name, name, sizeof F->name); strlcpy(F->type, type, sizeof F->type); strlcpy(F->domain, dom, sizeof F->domain); F->ifi = ifi;
 }
+#include <ifaddrs.h>
+#include <net/if_media.h>
+#include <sys/ioctl.h>
+/// 网卡还在、而且链路是激活的（拔线后 USB 网卡要么消失，要么还在但链路变成"未激活"——只看 UP/RUNNING 标志看不出来）
+static BOOL ifUp(const char *name) {
+    struct ifaddrs *ia; BOOL found = NO; if (getifaddrs(&ia)) return YES;
+    for (struct ifaddrs *p = ia; p; p = p->ifa_next) if (!strcmp(p->ifa_name, name) && (p->ifa_flags & IFF_UP)) { found = YES; break; }
+    freeifaddrs(ia); if (!found) return NO;
+    int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return YES;
+    struct ifmediareq m; memset(&m, 0, sizeof m); strlcpy(m.ifm_name, name, sizeof m.ifm_name);
+    BOOL up = YES; if (ioctl(s, SIOCGIFMEDIA, &m) == 0 && (m.ifm_status & IFM_AVALID) && !(m.ifm_status & IFM_ACTIVE)) up = NO;
+    close(s); return up;
+}
 static BOOL isWirelessIf(const char *n) { return !strcmp(n, "en0") || !strncmp(n, "awdl", 4) || !strncmp(n, "llw", 3); }
 /// 找到通过"有线 USB 网卡"可达的 iPad（每张网卡一个地址）
 static int findUSBNetPeers(Peer *out, int max) {
@@ -153,7 +166,7 @@ static int findUSBNetPeers(Peer *out, int max) {
     }
     DNSServiceRefDeallocate(r);
     for (int i = 0; i < x.n && n < max; i++) {
-        char ifn[IF_NAMESIZE] = ""; if (!if_indextoname(x.f[i].ifi, ifn) || isWirelessIf(ifn) || !strncmp(ifn, "lo", 2) || !strncmp(ifn, "utun", 4)) continue;
+        char ifn[IF_NAMESIZE] = ""; if (!if_indextoname(x.f[i].ifi, ifn) || isWirelessIf(ifn) || !strncmp(ifn, "lo", 2) || !strncmp(ifn, "utun", 4) || !ifUp(ifn)) continue;   // 已拔掉的网卡（发现服务还缓存着）不试
         AwdlCtx a = {0}; DNSServiceRef q = NULL;
         strlcpy(a.name, x.f[i].name, sizeof a.name); strlcpy(a.type, x.f[i].type, sizeof a.type); strlcpy(a.domain, x.f[i].domain, sizeof a.domain); a.stage = 1;
         if (!DNSServiceResolve(&q, 0, x.f[i].ifi, a.name, a.type, a.domain, resolveCB, &a) && pump(q, &a, 2, 1)) {
@@ -176,11 +189,13 @@ static uint64_t frameHash(const uint8_t *buf, size_t bpr, int w, int h) {
 }
 static int routeRank(NSString *r) { return [r hasPrefix:@"USBNET"] ? 0 : [r isEqual:@"USB"] ? 1 : [r isEqual:@"LAN"] ? 2 : 3; }
 
-static int connectAddr6(const struct sockaddr_in6 *a) {
+static int connectAddr6T(const struct sockaddr_in6 *a, int secs);
+static int connectAddr6(const struct sockaddr_in6 *a) { return connectAddr6T(a, 1); }   // USB 网卡：对方就在线的另一头，1 秒连不上就是不通
+static int connectAddr6T(const struct sockaddr_in6 *a, int secs) {
     int fd = socket(AF_INET6, SOCK_STREAM, 0);
     int fl = fcntl(fd, F_GETFL); fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     connect(fd, (const void *)a, sizeof *a);
-    fd_set w; FD_ZERO(&w); FD_SET(fd, &w); struct timeval tv = {3, 0}; int err = 0; socklen_t el = sizeof err;
+    fd_set w; FD_ZERO(&w); FD_SET(fd, &w); struct timeval tv = {secs, 0}; int err = 0; socklen_t el = sizeof err;
     if (select(fd + 1, NULL, &w, NULL, &tv) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) || err) { close(fd); return -1; }
     fcntl(fd, F_SETFL, fl);
     return fd;
@@ -381,7 +396,7 @@ static void vidClose(void) { int old = gVid; gVid = -1; if (old >= 0) close(old)
     uint32_t _frame;
     // —— 运动层（分层感知同步）——
     BOOL _motionOn;                       // 无线时开：持续在动的区域改走 HEVC
-    uint8_t _act[NT], _owned[NT]; float _heat[NT]; double _heatT; uint64_t _tileH[NT]; BOOL _vRealDirty, _needFull, _fastCodec; /* _fastCodec：这帧变化块多 → 用快的 LZ4（压缩时间比省下的流量更要紧） */ uint8_t _vChg[NT];   // _vChg：视频期间真的变过的块（补全时优先）   // _heat：每块最近的变化频度（按时间衰减，时间常数 100ms）         // 每块变化历史（位）/ 当前是否归 HEVC
+    uint8_t _act[NT], _owned[NT]; float _heat[NT]; double _heatT; uint64_t _tileH[NT]; BOOL _vRealDirty, _needFull, _fastCodec, _skipUSBOnce; NSString *_watchRoute; NSArray *_watchIfs; int _pendFds[NCONN]; NSString *_pendRoute; double _usbSeenT; BOOL _skipUSBNetOnce; /* _fastCodec：这帧变化块多 → 用快的 LZ4（压缩时间比省下的流量更要紧） */ uint8_t _vChg[NT];   // _vChg：视频期间真的变过的块（补全时优先）   // _heat：每块最近的变化频度（按时间衰减，时间常数 100ms）         // 每块变化历史（位）/ 当前是否归 HEVC
     int _oX, _oY, _oW, _oH, _sentOX, _sentOY, _sentOW, _sentOH;   // 当前归属矩形（像素，按块对齐）/ 上次告诉 iPad 的
     uint32_t _regionId; double _lastActiveT, _shrinkSince;
     VTCompressionSessionRef _venc; int _vSessW, _vSessH, _vEncW, _vEncH; volatile BOOL _vNeedKey;
@@ -1228,6 +1243,7 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
 - (void)dropLink:(NSString *)why {
     if (_fd[0] < 0) return;
     LOG(@"link down (%@)", why);
+    if ([_route hasPrefix:@"USBNET("] && ![why isEqual:@"upgrade"]) _skipUSBNetOnce = YES;   // USB 网卡上掉线：下一轮先不试它（多半还没恢复），先用 usbmux / 无线顶上，之后再自动升级回来
     for (int c = 0; c < NCONN; c++) { if (_fd[c] >= 0) close(_fd[c]); _fd[c] = -1; }
     _route = @"-";   // 统计行不再显示过期线路
     udpClose(); vidClose();
@@ -1248,8 +1264,14 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
                     goto linked;
                 }
                 // 1) 原生 USB 网卡（两条连接分别走不同网卡）
-                if (!getenv("NOUSB") && !getenv("NOUSBNET")) {
-                    Peer pe[4]; int np = findUSBNetPeers(pe, 4);
+                BOOL skipUSB = self->_skipUSBOnce; self->_skipUSBOnce = NO;   // 刚拔线：这一轮直接走无线，不去等 USB 超时
+                BOOL skipNet = self->_skipUSBNetOnce; self->_skipUSBNetOnce = NO;
+                if (!getenv("NOUSB") && !getenv("NOUSBNET") && !skipUSB && (!skipNet || self->_pendRoute)) {
+                    Peer pe[4]; int np = 0;
+                    if (self->_pendRoute) {   // 升级时已在无线还开着时连好的 USB 连接：直接接管，切换零等待
+                        for (int c = 0; c < NCONN; c++) fds[c] = self->_pendFds[c];
+                        ok = YES; route = self->_pendRoute; self->_pendRoute = nil;
+                    } else np = findUSBNetPeers(pe, 4);
                     if (np) {
                         ok = YES; NSMutableArray *ifs = [NSMutableArray new];
                         for (int c = 0; c < NCONN; c++) { Peer *P = &pe[c % np]; fds[c] = connectAddr6(&P->addr); if (fds[c] < 0) ok = NO; [ifs addObject:@(P->ifname)]; }
@@ -1258,7 +1280,7 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
                     }
                 }
                 // 2) usbmux
-                if (!ok) { ok = YES; route = @"USB"; for (int c = 0; c < NCONN; c++) { fds[c] = getenv("NOUSB") ? -1 : connectUSB(); if (fds[c] < 0) ok = NO; } }
+                if (!ok && !skipUSB) { ok = YES; route = @"USB"; for (int c = 0; c < NCONN; c++) { fds[c] = getenv("NOUSB") ? -1 : connectUSB(); if (fds[c] < 0) ok = NO; } }
                 if (!ok) {
                     for (int c = 0; c < NCONN; c++) if (fds[c] >= 0) close(fds[c]);
                     ok = YES; route = @"LAN";
@@ -1269,7 +1291,7 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
                     for (int c = 0; c < NCONN; c++) if (fds[c] >= 0) { close(fds[c]); fds[c] = -1; }
                     struct sockaddr_in6 a6; ok = resolveAWDL(&a6); route = @"AWDL";
                     if (ok) { char ip[64]; inet_ntop(AF_INET6, &a6.sin6_addr, ip, sizeof ip); LOG(@"AWDL peer %s%%awdl0 port %d", ip, ntohs(a6.sin6_port)); }
-                    for (int c = 0; ok && c < NCONN; c++) { fds[c] = connectAddr6(&a6); if (fds[c] < 0) ok = NO; }
+                    for (int c = 0; ok && c < NCONN; c++) { fds[c] = connectAddr6T(&a6, 3); if (fds[c] < 0) ok = NO; }
                 }
             linked:
                 if (ok) {
@@ -1300,14 +1322,51 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
                     [self readCtl:f0];
                     self->_curHash = 0;   // 新连接：重发光标形状
                 } else for (int c = 0; c < NCONN; c++) if (fds[c] >= 0) close(fds[c]);
-            } else if (routeRank(self->_route) > 0 && ++self->_upgradeTick % 5 == 0) {
-                // 不在最优线路：每 5 秒看看有没有更好的（插回线 → 自动换回 USB）
-                Peer pe[2]; int better = 0;
-                if (!getenv("NOUSB") && !getenv("NOUSBNET") && findUSBNetPeers(pe, 2)) better = 1;
-                else if (routeRank(self->_route) > 1 && !getenv("NOUSB")) { int t = connectUSB(); if (t >= 0) { close(t); better = 1; } }
-                if (better) { LOG(@"发现更好的线路，从 %@ 升级", self->_route); [self dropLink:@"upgrade"]; }
+            } else if (routeRank(self->_route) > 0 && ++self->_upgradeTick % 2 == 0) {
+                // 不在最优线路：每 2 秒看看有没有更好的（插回线 → 自动换回 USB）。找到就带着结果立刻重连，不等下一轮、不重新搜索
+                Peer pe[4]; int better = 0, np = 0;
+                if (!getenv("NOUSB") && !getenv("NOUSBNET") && (np = findUSBNetPeers(pe, 4))) {
+                    // 先把 USB 连接全部建好（无线照常在用），都通了再切；某张网卡连不上就两条都走能通的那张
+                    double t0 = CFAbsoluteTimeGetCurrent(); int f[NCONN], good = -1; NSMutableArray *ifs = [NSMutableArray new];
+                    for (int c = 0; c < NCONN; c++) { Peer *P = &pe[c % np]; f[c] = connectAddr6(&P->addr); if (f[c] >= 0 && good < 0) good = c % np; }
+                    for (int c = 0; c < NCONN; c++) if (f[c] < 0 && good >= 0) f[c] = connectAddr6(&pe[good].addr);
+                    BOOL all = YES; for (int c = 0; c < NCONN; c++) all &= f[c] >= 0;
+                    if (all) {
+                        for (int c = 0; c < NCONN; c++) { int k = c % np; for (int j = 0; j < np; j++) if (!memcmp(&pe[j].addr, &pe[k].addr, sizeof pe[j].addr)) k = j; [ifs addObject:@(pe[k].ifname)]; }
+                        for (int c = 0; c < NCONN; c++) self->_pendFds[c] = f[c];
+                        self->_pendRoute = [NSString stringWithFormat:@"USBNET(%@)", [ifs componentsJoinedByString:@"+"]]; better = 1;
+                        LOG(@"USB 连接已预先建好（%.0fms）", (CFAbsoluteTimeGetCurrent() - t0) * 1000);
+                    } else for (int c = 0; c < NCONN; c++) if (f[c] >= 0) close(f[c]);
+                }
+                else if (routeRank(self->_route) > 1 && !getenv("NOUSB")) {
+                    // 插线后 usbmux 比 USB 网卡早几秒出现：先别急着切到较慢的 usbmux，等 USB 网卡；8 秒后网卡还没有才用 usbmux
+                    int t = connectUSB();
+                    if (t >= 0) { close(t); if (!self->_usbSeenT) self->_usbSeenT = CFAbsoluteTimeGetCurrent(); else if (CFAbsoluteTimeGetCurrent() - self->_usbSeenT > 8) better = 1; }
+                    else self->_usbSeenT = 0;
+                }
+                if (better) {
+                    LOG(@"发现更好的线路，从 %@ 升级", self->_route); self->_usbSeenT = 0;
+                    for (int c = 0; c < NCONN; c++) if (self->_fd[c] >= 0) shutdown(self->_fd[c], SHUT_RDWR);   // 先让卡在无线发送上的线程立刻返回，切换不排队
+                    dispatch_sync(self->_workQ, ^{ [self dropLink:@"upgrade"]; }); continue;
+                }
             }
-            sleep(1);
+            // 连着 USB 网卡时每 0.2 秒看一眼网卡：一拔线马上断开并改走无线（不用等发送缓冲堆满、写超时）
+            for (int k = 0; k < 5; k++) {
+                usleep(200000);
+                NSString *r = self->_route;
+                if (self->_fd[0] >= 0 && [r hasPrefix:@"USBNET("]) {
+                    NSString *ifs = [r substringWithRange:NSMakeRange(7, r.length - 8)]; BOOL gone = NO;
+                    if (![r isEqual:self->_watchRoute]) {   // 新连接：只监视此刻确实激活的网卡（避免把本来就"未激活"的误判成拔线）
+                        self->_watchRoute = r; NSMutableArray *w = [NSMutableArray new];
+                        for (NSString *n in [ifs componentsSeparatedByString:@"+"]) if (ifUp(n.UTF8String) && ![w containsObject:n]) [w addObject:n];
+                        self->_watchIfs = w; LOG(@"监视 USB 网卡：%@", w.count ? [w componentsJoinedByString:@" "] : @"（无可监视的）");
+                    }
+                    for (NSString *n in self->_watchIfs) if (!ifUp(n.UTF8String)) { gone = YES; break; }
+                    if (gone) { self->_skipUSBOnce = YES; self->_watchRoute = nil;
+                        for (int c = 0; c < NCONN; c++) if (self->_fd[c] >= 0) shutdown(self->_fd[c], SHUT_RDWR);
+                        dispatch_sync(self->_workQ, ^{ [self dropLink:@"USB 网卡断开（拔线）"]; }); break; }
+                }
+            }
         }
     });
 }
