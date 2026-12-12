@@ -32,7 +32,7 @@ static NSDictionary *defaults(void) {
 static NSArray *actions(int kind) {   // [值, 显示名]
     if (kind == 1) return @[@[@"zoom", @"缩放（和触控板一样顺滑）"], @[@"zoomkeys", @"缩放（用 ⌘+ / ⌘− 按键）"], @[@"none", @"不执行"]];
     if (kind == 2) return @[@[@"rotate", @"旋转"], @[@"none", @"不执行"]];
-    return @[@[@"smartzoom", @"智能缩放"], @[@"back", @"后退（⌘[）"], @[@"forward", @"前进（⌘]）"], @[@"missioncontrol", @"调度中心"], @[@"appwindows", @"当前应用的所有窗口"],
+    return @[@[@"smartzoom", @"智能缩放"], @[@"back", @"后退 / 上一张"], @[@"forward", @"前进 / 下一张"], @[@"missioncontrol", @"调度中心"], @[@"appwindows", @"当前应用的所有窗口"],
              @[@"spaceleft", @"切到左边的桌面"], @[@"spaceright", @"切到右边的桌面"], @[@"showdesktop", @"显示桌面"], @[@"launchpad", @"启动台"],
              @[@"key:", @"自定义快捷键…"], @[@"open:", @"打开应用…"], @[@"none", @"不执行"]];
 }
@@ -64,7 +64,7 @@ static NSTextField *label(NSString *s, CGFloat size, NSColor *c) {
     CFPropertyListRef en = CFPreferencesCopyAppValue(CFSTR("gesturesEnabled"), kDomain);
     _enable.state = (!en || (CFGetTypeID(en) == CFBooleanGetTypeID() && CFBooleanGetValue(en))) ? NSControlStateValueOn : NSControlStateValueOff; if (en) CFRelease(en);
     [col addArrangedSubview:_enable];
-    NSTextField *note = label(@"单指点按、拖动，双指滚动、双指轻点（右键）不受影响。三指及以上的手势需要在 iPad 的「设置 → 多任务与手势」里关闭系统手势，否则会被 iPad 自己先处理。改动立即生效。", 11, NSColor.secondaryLabelColor);
+    NSTextField *note = label(@"单指点按、拖动，双指滚动、双指轻点（右键）不受影响。「后退 / 前进」在照片、预览里是上一张 / 下一张，在浏览器里是 ⌘[ / ⌘]。三指及以上的手势需要在 iPad 的「设置 → 多任务与手势」里关闭系统手势，否则会被 iPad 自己先处理。改动立即生效。", 11, NSColor.secondaryLabelColor);
     [note.widthAnchor constraintEqualToConstant:580].active = YES; [col addArrangedSubview:note];
 
     NSGridView *grid = [NSGridView gridViewWithNumberOfColumns:3 rows:0]; grid.rowSpacing = 8; grid.columnSpacing = 12;

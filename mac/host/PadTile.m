@@ -1080,8 +1080,18 @@ static void runMissionControl(NSString *arg) {
 static void runDiscreteAction(NSString *a) {
     if ([a isEqual:@"none"]) return;
     if ([a isEqual:@"smartzoom"]) { postTrackpadGesture(61, 0, 0, 0); postTrackpadGesture(22, 0, 0, 0); postTrackpadGesture(62, 0, 0, 0); }
-    else if ([a isEqual:@"back"]) postCombo(@"cmd+[");
-    else if ([a isEqual:@"forward"]) postCombo(@"cmd+]");
+    else if ([a isEqual:@"back"] || [a isEqual:@"forward"]) {
+        // 看图类 App（照片、预览、快速查看）翻上一张/下一张用方向键；其他（浏览器、访达等）用 ⌘[ / ⌘]
+        NSString *front = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @"";
+        static NSSet *viewers; static dispatch_once_t once;
+        dispatch_once(&once, ^{ viewers = [NSSet setWithArray:@[@"com.apple.Photos", @"com.apple.Preview", @"com.apple.QuickLookUIFramework.QLPreviewGenerationExtension", @"com.apple.quicklook.QuickLookUIService", @"com.apple.Image_Capture"]]; });
+        BOOL viewer = [viewers containsObject:front];
+        BOOL back = [a isEqual:@"back"];
+        // 看图 App 在处理刚才那段横向滚动时会忽略紧接着的方向键（实测 150ms 内无效、350ms 有效）：等 0.4 秒再翻页
+        if (viewer) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ postCombo(back ? @"left" : @"right"); });
+        else postCombo(back ? @"cmd+[" : @"cmd+]");
+        LOG(@"手势 %@：前台 %@ → %@", a, front, viewer ? (back ? @"←" : @"→") : (back ? @"⌘[" : @"⌘]"));
+    }
     else if ([a isEqual:@"missioncontrol"]) runMissionControl(nil);
     else if ([a isEqual:@"appwindows"]) runMissionControl(@"2");
     else if ([a isEqual:@"showdesktop"]) runMissionControl(@"1");
