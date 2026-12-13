@@ -1,9 +1,9 @@
 #!/bin/zsh
 # 测试台：独立测试虚拟屏 + 本机模拟接收端 + 弱网模拟；拖窗口 N 秒后做无损收敛校验
-TB=${0:A:h}; HOSTBIN=${HOSTBIN:-$TB/../mac/host/PadHost}; S=$TB
+TB=~/Documents/Scripts/padlink/testbench; HOSTBIN=~/Documents/Scripts/padlink/host/PadTile.layer; S=/private/tmp/claude-501/s/188639818666/scratchpad
 SECS=${SECS:-10}
 pkill -f "PadTile.layer" 2>/dev/null; pkill -x PadRecv 2>/dev/null; sleep 1
-PADTEST=1 GOP=${GOP:-12} $HOSTBIN > $TB/host.log 2>&1 &
+NOAUDIO=1 PADTEST=1 GOP=${GOP:-12} $HOSTBIN > $TB/host.log 2>&1 &
 HP=$!; sleep 4
 D=$(grep -oE 'virtual display [0-9]+' $TB/host.log | head -1 | grep -oE '[0-9]+$'); print "测试虚拟屏 $D"
 $TB/PadRecv $D > $TB/recv.log 2>&1 &

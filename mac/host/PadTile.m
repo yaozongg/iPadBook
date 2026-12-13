@@ -15,6 +15,94 @@
 #import <arm_acle.h>
 #import <os/lock.h>
 #import <pthread.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#import <CommonCrypto/CommonCrypto.h>
+#import <CoreAudio/CoreAudio.h>
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
+#include <stdatomic.h>
+
+static void LOG(NSString *fmt, ...);
+// ── 声音送 iPad：无线 + Mac 模式时，截取 Mac 全部系统声音（同时让 Mac 喇叭静音），每 10ms 一包 PCM 发给 iPad 播放 ──
+#define AR_FRAMES 96000                 // 环形缓冲：最多存 2 秒（48kHz 立体声 int16）
+static int16_t gAR[AR_FRAMES * 2];
+static _Atomic uint64_t gArW, gArR;     // 写入 / 读出的帧计数（单生产者单消费者，无锁）
+static double gArRate = 48000;
+static AudioObjectID gTap, gAgg; static AudioDeviceIOProcID gAProc;
+static CFStringRef copyStrProp(AudioObjectID o, AudioObjectPropertySelector sel) {
+    AudioObjectPropertyAddress a = {sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    CFStringRef v = NULL; UInt32 sz = sizeof v; if (AudioObjectGetPropertyData(o, &a, 0, NULL, &sz, &v)) return NULL; return v; }
+static void audioStop(void) {
+    if (gAgg) { if (gAProc) { AudioDeviceStop(gAgg, gAProc); AudioDeviceDestroyIOProcID(gAgg, gAProc); } AudioHardwareDestroyAggregateDevice(gAgg); }
+    if (gTap) AudioHardwareDestroyProcessTap(gTap);
+    gAgg = gTap = 0; gAProc = NULL;
+}
+static BOOL audioStart(void) {
+    CATapDescription *d = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
+    d.name = @"iPadBook"; d.privateTap = YES; d.muteBehavior = CATapMutedWhenTapped;   // 只在我们读取时让 Mac 喇叭静音：一停就自动恢复
+    OSStatus e = AudioHardwareCreateProcessTap(d, &gTap);
+    if (e || !gTap) { LOG(@"声音截取失败（%d）：可能还没允许 PadHost「录制系统音频」", (int)e); gTap = 0; return NO; }
+    AudioObjectPropertyAddress a = {kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioStreamBasicDescription f = {0}; UInt32 sz = sizeof f; AudioObjectGetPropertyData(gTap, &a, 0, NULL, &sz, &f);
+    gArRate = f.mSampleRate > 0 ? f.mSampleRate : 48000;
+    CFStringRef tapUID = copyStrProp(gTap, kAudioTapPropertyUID);
+    AudioObjectPropertyAddress da = {kAudioHardwarePropertyDefaultSystemOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectID out = 0; sz = sizeof out; AudioObjectGetPropertyData(kAudioObjectSystemObject, &da, 0, NULL, &sz, &out);
+    CFStringRef outUID = out ? copyStrProp(out, kAudioDevicePropertyDeviceUID) : NULL;
+    NSMutableDictionary *agg = [@{ @kAudioAggregateDeviceNameKey: @"iPadBook 声音", @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
+        @kAudioAggregateDeviceIsPrivateKey: @YES, @kAudioAggregateDeviceIsStackedKey: @NO, @kAudioAggregateDeviceTapAutoStartKey: @YES,
+        @kAudioAggregateDeviceTapListKey: @[@{ @kAudioSubTapUIDKey: (__bridge NSString *)tapUID, @kAudioSubTapDriftCompensationKey: @YES }] } mutableCopy];
+    if (outUID) { agg[@kAudioAggregateDeviceMainSubDeviceKey] = (__bridge NSString *)outUID; agg[@kAudioAggregateDeviceSubDeviceListKey] = @[@{ @kAudioSubDeviceUIDKey: (__bridge NSString *)outUID }]; }
+    e = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)agg, &gAgg);
+    if (tapUID) CFRelease(tapUID); if (outUID) CFRelease(outUID);
+    if (e || !gAgg) { LOG(@"声音聚合设备创建失败（%d）", (int)e); gAgg = 0; audioStop(); return NO; }
+    BOOL nonInter = (f.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    e = AudioDeviceCreateIOProcIDWithBlock(&gAProc, gAgg, NULL, ^(const AudioTimeStamp *now, const AudioBufferList *in, const AudioTimeStamp *it, AudioBufferList *o, const AudioTimeStamp *ot) {
+        if (!in || !in->mNumberBuffers) return;
+        const float *L, *R; UInt32 n, st;
+        if (nonInter && in->mNumberBuffers >= 2) { L = in->mBuffers[0].mData; R = in->mBuffers[1].mData; n = in->mBuffers[0].mDataByteSize / 4; st = 1; }
+        else { UInt32 ch = in->mBuffers[0].mNumberChannels ?: 2; L = in->mBuffers[0].mData; R = ch > 1 ? L + 1 : L; n = in->mBuffers[0].mDataByteSize / 4 / ch; st = ch; }
+        if (!L) return;
+        uint64_t w = atomic_load(&gArW);
+        for (UInt32 i = 0; i < n; i++) { float l = L[i * st], r = R[i * st];
+            l = l > 1 ? 1 : l < -1 ? -1 : l; r = r > 1 ? 1 : r < -1 ? -1 : r;
+            size_t k = (size_t)((w + i) % AR_FRAMES) * 2; gAR[k] = (int16_t)(l * 32767); gAR[k + 1] = (int16_t)(r * 32767); }
+        atomic_store(&gArW, w + n);
+    });
+    if (e || AudioDeviceStart(gAgg, gAProc)) { LOG(@"声音设备启动失败（%d）", (int)e); audioStop(); return NO; }
+    atomic_store(&gArR, atomic_load(&gArW));
+    LOG(@"声音截取开始：%.0f Hz，Mac 喇叭静音，声音由 iPad 播放", gArRate);
+    return YES;
+}
+/// Mac 当前的音量（0–1）和静音：iPad 的系统音量跟着它走
+static BOOL macVolume(float *vol, int *mute) {
+    AudioObjectPropertyAddress da = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectID d = 0; UInt32 sz = sizeof d; if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &da, 0, NULL, &sz, &d) || !d) return NO;
+    AudioObjectPropertyAddress va = {'vmvc' /* VirtualMainVolume */, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
+    Float32 v = 1; sz = sizeof v; if (AudioObjectGetPropertyData(d, &va, 0, NULL, &sz, &v)) { va.mSelector = kAudioDevicePropertyVolumeScalar; va.mElement = 1; sz = sizeof v; if (AudioObjectGetPropertyData(d, &va, 0, NULL, &sz, &v)) v = 1; }
+    AudioObjectPropertyAddress ma = {kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
+    UInt32 m = 0; sz = sizeof m; AudioObjectGetPropertyData(d, &ma, 0, NULL, &sz, &m);
+    *vol = v; *mute = m != 0; return YES;
+}
+static NSString *audioFlagPath(void) { return [@"~/Documents/Scripts/padlink/host/audio.on" stringByExpandingTildeInPath]; }   // MacKBD 看它决定音量键给谁
+
+// ── 密码键盘（Mac 锁屏时 iPad 用系统键盘输密码）：和 PadView 共用的加密，密钥 padlink/host/keypad.key（32 字节）
+static void kpDerive(const uint8_t *psk, const char *label, uint8_t out[32]) { CCHmac(kCCHmacAlgSHA256, psk, 32, label, strlen(label), out); }
+static void kpCrypt(const uint8_t *psk, const uint8_t ctr[8], const uint8_t *in, uint8_t *out, size_t n) {
+    uint8_t k[32], iv[16] = {0}; kpDerive(psk, "ipadbook-keypad-enc", k); memcpy(iv, ctr, 8);
+    CCCryptorRef r; size_t mv;
+    if (CCCryptorCreateWithMode(kCCEncrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding, iv, k, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &r) == kCCSuccess) { CCCryptorUpdate(r, in, n, out, n, &mv); CCCryptorRelease(r); }
+    memset(k, 0, sizeof k); }
+static void kpTag(const uint8_t *psk, const uint8_t *msg, size_t n, uint8_t out[32]) { uint8_t k[32]; kpDerive(psk, "ipadbook-keypad-mac", k); CCHmac(kCCHmacAlgSHA256, k, 32, msg, n, out); memset(k, 0, sizeof k); }
+static int screenLocked(void) {
+    CFDictionaryRef d = CGSessionCopyCurrentDictionary(); if (!d) return 0;
+    CFTypeRef v = CFDictionaryGetValue(d, CFSTR("CGSSessionScreenIsLocked")); int r = 0;
+    if (v && CFGetTypeID(v) == CFBooleanGetTypeID()) r = CFBooleanGetValue(v); else if (v && CFGetTypeID(v) == CFNumberGetTypeID()) { int x = 0; CFNumberGetValue(v, kCFNumberIntType, &x); r = x != 0; }
+    CFRelease(d); return r; }
+// 美式键盘（ABC）布局：虚拟键码 0–50 对应的字符；\1 = 不用的键位
+static const char kUSPlain[] = "asdfhgzxcv\1bqweryt123465=97-80]ou[ip\1lj'k;\\,/nm.\1 `";
+static const char kUSShift[] = "ASDFHGZXCV\1BQWERYT!@#$^%+(&_*)}OU{IP\1LJ\"K:|<?NM>\1 ~";
 #import <mach/mach_time.h>
 #import <sys/socket.h>
 #import <sys/un.h>
@@ -32,7 +120,9 @@ enum { W = 2732, H = 2048, T = 128, COLS = (W + T - 1) / T, ROWS = (H + T - 1) /
 
 static BOOL gLocalCursor = YES, gVerify = NO, gNoRowCrop = NO;
 static double gFpsWifi = 60, gFpsUsb = 80;
-static const char *gIPadHost = "iPad.local";   // 局域网里 iPad 的地址：defaults write com.ipadbook.padhost ipadHost <IP 或主机名>
+// 无线档位：宁可稳定在低一档，也不在高低之间跳。iPad 每 2 秒回报一次（卡顿/丢帧/断音/抖动），差了降一档、连续 10 秒都好才升一档
+static const struct { int fps, mbps; } kWLv[] = {{60, 40}, {45, 28}, {30, 18}, {30, 10}};
+static int gWLevel, gWGood; static double gWChanged, gFpsWifiMax = 60; static int gVidMbpsMax = 40; static volatile BOOL gVidBrDirty;
 static BOOL gFullVid = YES; static double gVidScale = 1.0; static int gVidMbps = 40, gWifiSndKB = 512;   // 码率小一点、发送缓冲小一点：AWDL 跳信道停顿后，积压的数据更快排空   // 无线：一有运动就整屏走视频（不切小区域，编码器不反复重建）；停下后补回无损   // 帧率上限（经用户同意的折中）：无线 60、有线 80；iPad 仍以 120Hz 刷新，光标不受限
 static volatile BOOL gWirelessCodec = NO;   // 当前线路是无线 → 用 LZFSE   // 光标由 iPad 本地绘制：抓屏不带光标，位置/形状单独发
 static void LOG(NSString *fmt, ...) {
@@ -79,6 +169,32 @@ static int connectUSB(void) {
     if (usbmuxMsg(fd, m, &r) || [r[@"Number"] intValue] != 0) { close(fd); return -1; }
     return fd;
 }
+// iPad 在家里网络上的地址不再写死：后台每 3 秒按名字（iPad.local）查一次，
+// 只采用和 Mac 的 Wi‑Fi（en0）同一网段的 IPv4（排除 USB 网卡等其他地址）。查不到时沿用上次的结果。
+static char gLanIP[INET_ADDRSTRLEN] = "iPad.local";
+static pthread_mutex_t gLanMu = PTHREAD_MUTEX_INITIALIZER;
+static void lanIP(char *out) { pthread_mutex_lock(&gLanMu); strcpy(out, gLanIP); pthread_mutex_unlock(&gLanMu); }
+static void *lanResolver(void *x) {
+    while (1) { @autoreleasepool {
+        uint32_t net = 0, mask = 0; struct ifaddrs *ia;
+        if (!getifaddrs(&ia)) { for (struct ifaddrs *p = ia; p; p = p->ifa_next)
+            if (!strcmp(p->ifa_name, "en0") && p->ifa_addr && p->ifa_addr->sa_family == AF_INET && p->ifa_netmask) {
+                mask = ntohl(((struct sockaddr_in *)p->ifa_netmask)->sin_addr.s_addr); net = ntohl(((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr) & mask; break; }
+            freeifaddrs(ia); }
+        struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *res;
+        if (mask && !getaddrinfo("iPad.local", "7120", &hints, &res)) {
+            for (struct addrinfo *r = res; r; r = r->ai_next) {
+                struct in_addr a = ((struct sockaddr_in *)r->ai_addr)->sin_addr;
+                if ((ntohl(a.s_addr) & mask) != net) continue;
+                char ip[INET_ADDRSTRLEN]; inet_ntop(AF_INET, &a, ip, sizeof ip);
+                pthread_mutex_lock(&gLanMu); BOOL changed = strcmp(gLanIP, ip) != 0; if (changed) strcpy(gLanIP, ip); pthread_mutex_unlock(&gLanMu);
+                if (changed) LOG(@"iPad 在家里网络上的地址：%s", ip);
+                break; }
+            freeaddrinfo(res); }
+        usleep(3000000); } }
+    return NULL;
+}
+
 static int connectTCP(const char *host) {
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *res;
     if (getaddrinfo(host, "7120", &hints, &res)) return -1;
@@ -90,6 +206,89 @@ static int connectTCP(const char *host) {
     if (select(fd + 1, NULL, &w, NULL, &tv) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) || err) { close(fd); return -1; }
     fcntl(fd, F_SETFL, fl);
     return fd;
+}
+
+
+#pragma mark - AWDL 直连（Network.framework）
+// AWDL 是苹果的"受限网卡"：普通 BSD 套接字走不了（SO_AWDL_UNRESTRICTED 要系统授权，Mac 上拿不到）。
+// Network.framework 开启点对点时会合法放行 AWDL，所以 AWDL 上的连接用它建，再经本机 socketpair 中转给现有的 fd 逻辑。
+#import <Network/Network.h>
+static nw_endpoint_t gAwdlRemote;   // AWDL 上 iPad 的地址（视频 UDP 通道用）
+static nw_parameters_t awdlParams(BOOL udp) {
+    nw_parameters_t p = udp ? nw_parameters_create_secure_udp(NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION)
+        : nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, ^(nw_protocol_options_t o) { nw_tcp_options_set_no_delay(o, true); });
+    nw_parameters_set_include_peer_to_peer(p, true);
+    if (!getenv("AWDL_BE")) nw_parameters_set_service_class(p, nw_service_class_interactive_video);   // 实时视频类：系统给 AWDL 多分时间、少排队
+    nw_parameters_prohibit_interface_type(p, nw_interface_type_wired); nw_parameters_prohibit_interface_type(p, nw_interface_type_loopback);
+    nw_parameters_prohibit_interface_type(p, nw_interface_type_cellular);
+    // 除 awdl0 以外的网卡（家里 Wi‑Fi en0 等）全部禁止，否则系统会挑那条更"正常"的路
+    nw_path_monitor_t m = nw_path_monitor_create(); dispatch_semaphore_t sem = dispatch_semaphore_create(0); __block BOOL got = NO;
+    nw_path_monitor_set_queue(m, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    nw_path_monitor_set_update_handler(m, ^(nw_path_t path) {
+        if (got) return; got = YES;
+        nw_path_enumerate_interfaces(path, ^bool(nw_interface_t i) { if (strcmp(nw_interface_get_name(i), "awdl0")) nw_parameters_prohibit_interface(p, i); return true; });
+        dispatch_semaphore_signal(sem);
+    });
+    nw_path_monitor_start(m); dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)); nw_path_monitor_cancel(m);
+    return p;
+}
+static BOOL nwStart(nw_connection_t c, double secs) {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0); __block int st = 0;
+    nw_connection_set_state_changed_handler(c, ^(nw_connection_state_t s, nw_error_t e) {
+        if (s == nw_connection_state_ready && st == 0) { st = 1; dispatch_semaphore_signal(sem); }
+        else if ((s == nw_connection_state_failed || s == nw_connection_state_cancelled) && st == 0) { st = -1; dispatch_semaphore_signal(sem); }
+    });
+    nw_connection_set_queue(c, dispatch_queue_create("awdl", DISPATCH_QUEUE_SERIAL)); nw_connection_start(c);
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)));
+    if (st != 1) { nw_connection_cancel(c); return NO; }
+    return YES;
+}
+/// 按服务名在 AWDL 上连 iPad 的 PadView（TCP），返回本机 socketpair 的一端
+static int awdlConnectTCP(double secs) {
+    nw_endpoint_t ep = nw_endpoint_create_bonjour_service("iPad", "_padview._tcp", "local.");
+    nw_connection_t c = nw_connection_create(ep, awdlParams(NO));
+    if (!nwStart(c, secs)) return -1;
+    nw_path_t path = nw_connection_copy_current_path(c); gAwdlRemote = path ? nw_path_copy_effective_remote_endpoint(path) : NULL;
+    int sv[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { nw_connection_cancel(c); return -1; }
+    int big = 4 << 20; setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof big); setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+    int side = sv[1];
+    __block void (^rx)(void);   // iPad → Mac：收到就写进 socketpair
+    rx = ^{ nw_connection_receive(c, 1, 1 << 20, ^(dispatch_data_t d, nw_content_context_t ctx, bool done, nw_error_t e) {
+        __block BOOL ok = d != nil;
+        if (d) dispatch_data_apply(d, ^bool(dispatch_data_t r, size_t off, const void *buf, size_t len) {
+            const char *q = buf; while (len) { ssize_t w = write(side, q, len); if (w <= 0) { ok = NO; return false; } q += w; len -= w; } return true; });
+        if (!ok || done || e) { shutdown(side, SHUT_RDWR); rx = nil; return; }
+        rx(); }); };
+    rx();
+    [NSThread detachNewThreadWithBlock:^{   // Mac → iPad：从 socketpair 读出来发给 iPad；等上一块交给系统再发下一块，积压不越过系统缓冲
+        static const size_t N = 256 << 10; char *buf = malloc(N); dispatch_semaphore_t sem = dispatch_semaphore_create(0); __block BOOL err = NO;
+        while (!err) {
+            ssize_t n = read(side, buf, N); if (n <= 0) break;
+            dispatch_data_t d = dispatch_data_create(buf, n, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            nw_connection_send(c, d, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, false, ^(nw_error_t e) { if (e) err = YES; dispatch_semaphore_signal(sem); });
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        }
+        free(buf); nw_connection_cancel(c); close(side);
+    }];
+    return sv[0];
+}
+/// AWDL 上的视频 UDP 通道（iPad 7128），返回本机数据报 socketpair 的一端
+static int awdlConnectUDP(uint16_t port) {
+    if (!gAwdlRemote) return -1;
+    const struct sockaddr *sa = nw_endpoint_get_address(gAwdlRemote); if (!sa || sa->sa_family != AF_INET6) return -1;
+    struct sockaddr_in6 a6; memcpy(&a6, sa, sizeof a6); a6.sin6_port = htons(port);
+    nw_connection_t c = nw_connection_create(nw_endpoint_create_address((struct sockaddr *)&a6), awdlParams(YES));
+    if (!nwStart(c, 2)) return -1;
+    int sv[2]; if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) { nw_connection_cancel(c); return -1; }
+    int big = 4 << 20; setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof big); setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+    int side = sv[1];
+    [NSThread detachNewThreadWithBlock:^{
+        char buf[2048];
+        while (1) { ssize_t n = recv(side, buf, sizeof buf, 0); if (n <= 0) break;
+            nw_connection_send(c, dispatch_data_create(buf, n, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT), NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t e) {}); }
+        nw_connection_cancel(c); close(side);
+    }];
+    return sv[0];
 }
 
 #pragma mark - AWDL（苹果点对点 Wi‑Fi，没有路由器也能直连）
@@ -120,12 +319,12 @@ static BOOL pump(DNSServiceRef r, AwdlCtx *x, int want, double secs) {
 static BOOL resolveAWDL(struct sockaddr_in6 *out) {
     // 必须用"点对点接口"方式浏览（kDNSServiceInterfaceIndexP2P），系统才会经设备直连插件走 AWDL；直接指定 awdl0 的编号会绕过它
     AwdlCtx x = {0}; DNSServiceRef r = NULL; BOOL ok = NO; uint32_t idx;
-    if (!DNSServiceBrowse(&r, kDNSServiceFlagsIncludeP2P, kDNSServiceInterfaceIndexP2P, "_padview._tcp", NULL, browseCB, &x) && pump(r, &x, 1, 6)) {
+    if (!DNSServiceBrowse(&r, kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL, kDNSServiceInterfaceIndexP2P, "_padview._tcp", NULL, browseCB, &x) && pump(r, &x, 1, 6)) {
         idx = x.ifi;
         DNSServiceRefDeallocate(r); r = NULL;
-        if (!DNSServiceResolve(&r, kDNSServiceFlagsIncludeP2P, idx, x.name, x.type, x.domain, resolveCB, &x) && pump(r, &x, 2, 3)) {
+        if (!DNSServiceResolve(&r, kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL, idx, x.name, x.type, x.domain, resolveCB, &x) && pump(r, &x, 2, 3)) {
             DNSServiceRefDeallocate(r); r = NULL;
-            if (!DNSServiceGetAddrInfo(&r, kDNSServiceFlagsIncludeP2P, idx, kDNSServiceProtocol_IPv6, x.host, addrCB, &x) && pump(r, &x, 3, 3)) {
+            if (!DNSServiceGetAddrInfo(&r, kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL, idx, kDNSServiceProtocol_IPv6, x.host, addrCB, &x) && pump(r, &x, 3, 3)) {
                 x.addr.sin6_port = x.port; *out = x.addr; ok = YES;
             }
         }
@@ -310,7 +509,7 @@ static void *udpRecvLoop(void *x) {
 }
 static void udpOpen(int tcpfd, uint32_t sess) {
     struct sockaddr_storage a; socklen_t al = sizeof a;
-    if (getpeername(tcpfd, (void *)&a, &al)) return;
+    if (getpeername(tcpfd, (void *)&a, &al) || (a.ss_family != AF_INET && a.ss_family != AF_INET6)) return;
     if (a.ss_family == AF_INET) ((struct sockaddr_in *)&a)->sin_port = htons(7126); else ((struct sockaddr_in6 *)&a)->sin6_port = htons(7126);
     int fd = socket(a.ss_family, SOCK_DGRAM, 0), sb = 4 << 20;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb);
@@ -326,9 +525,9 @@ static void udpClose(void) { int old = gUdp; gUdp = -1; if (old >= 0) close(old)
 
 
 #pragma mark - 运动层视频通道（UDP 7128，不重传：4 片 + 1 片 XOR 校验，丢了靠关键帧恢复）
-// 包头 16 字节: [u32 session][u32 vseq][u16 idx][u16 nfrag][u8 kind 0数据 1校验][u8 0][u16 0]
+// 包头 16 字节: [u32 session][u32 vseq][u16 idx][u16 nfrag][u8 kind 0数据 1校验][u24 编码完成时刻 ms]（iPad 按它排播放时间）
 enum { VC = 1384, VG = 4 };
-static int gVid = -1; static uint32_t gVidSess, gVidSeq; static double gVidNext, gVidRate = 40e6;
+static int gVid = -1; static uint32_t gVidSess, gVidSeq; static double gVidNext, gVidRate = 40e6 / 8 * 5;   // 发包速度 = 码率的 5 倍：一帧摊开发，不一下子涌进 Wi‑Fi 排队
 static uint64_t gVidPkts;
 static double vnow(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9; }
 static void vidPace(int bytes) {
@@ -342,25 +541,32 @@ static BOOL vidLose(void) {   // 测试台：基础 1.5% 随机丢包 + 偶发�
     if (arc4random_uniform(1000) < 2) { burst = 20 + arc4random_uniform(200); return YES; }
     return arc4random_uniform(1000) < 15;
 }
-static void vidSendFrame(const uint8_t *m, uint32_t len) {   // 在编码回调线程里调用
+static double gVQWait, gVSendT;   // 统计：编码完到开始发的排队时间、发完一帧用的时间（取最大，每次回报清零）
+static void vidSendFrame(const uint8_t *m, uint32_t len, uint32_t ts, double tEnc) {   // 在发送队列里调用
     if (gVid < 0) return;
+    double t0 = vnow(); if (t0 - tEnc > gVQWait) gVQWait = t0 - tEnc;
     uint32_t seq = ++gVidSeq; int nfrag = (len + VC - 1) / VC;
     uint8_t pk[16 + VC], par[VC];
     for (int g = 0; g * VG < nfrag; g++) {
         memset(par, 0, VC);
         for (int k = 0; k < VG && g * VG + k < nfrag; k++) {
             int idx = g * VG + k, off = idx * VC, dl = MIN(VC, (int)len - off); uint8_t *p = pk;
-            put32(&p, gVidSess); put32(&p, seq); put16(&p, idx); put16(&p, nfrag); *p++ = 0; *p++ = 0; put16(&p, 0);
+            put32(&p, gVidSess); put32(&p, seq); put16(&p, idx); put16(&p, nfrag); *p++ = 0; *p++ = ts >> 16; *p++ = ts >> 8; *p++ = ts;
             memcpy(p, m + off, dl); for (int b = 0; b < dl; b++) par[b] ^= m[off + b];
             vidPace(16 + dl + 28); if (!vidLose()) send(gVid, pk, 16 + dl, 0); gVidPkts++;
         }
-        uint8_t *p = pk; put32(&p, gVidSess); put32(&p, seq); put16(&p, g); put16(&p, nfrag); *p++ = 1; *p++ = 0; put16(&p, 0);
+        uint8_t *p = pk; put32(&p, gVidSess); put32(&p, seq); put16(&p, g); put16(&p, nfrag); *p++ = 1; *p++ = ts >> 16; *p++ = ts >> 8; *p++ = ts;
         memcpy(p, par, VC); vidPace(16 + VC + 28); if (!vidLose()) send(gVid, pk, 16 + VC, 0); gVidPkts++;
     }
+    if (vnow() - t0 > gVSendT) gVSendT = vnow() - t0;
 }
 static void vidOpen(int tcpfd, uint32_t sess) {
     struct sockaddr_storage a; socklen_t al = sizeof a;
     if (getpeername(tcpfd, (void *)&a, &al)) return;
+    if (a.ss_family == AF_UNIX) {   // AWDL：画面连接是本机中转，视频通道也走 Network.framework
+        int fd = awdlConnectUDP(7128); if (fd < 0) { LOG(@"AWDL 视频通道建立失败"); return; }
+        gVidSess = sess; gVidSeq = 0; int old = gVid; gVid = fd; if (old >= 0) close(old); return;
+    }
     if (a.ss_family == AF_INET) ((struct sockaddr_in *)&a)->sin_port = htons(7128); else ((struct sockaddr_in6 *)&a)->sin6_port = htons(7128);
     int fd = socket(a.ss_family, SOCK_DGRAM, 0), sb = 4 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb);
     if (connect(fd, (void *)&a, al)) { close(fd); return; }
@@ -378,6 +584,8 @@ static void vidClose(void) { int old = gVid; gVid = -1; if (old >= 0) close(old)
     dispatch_queue_t _capQ, _workQ;
     int _fd[NCONN];
     NSString *_route; int _upgradeTick;
+    int _lockSent; uint64_t _kpLast; NSData *_kpKey;   // 密码键盘
+    BOOL _padActive, _audioOn, _audioPref; int _audioTick, _aGen; uint32_t _aSeq; float _lastVol; int _lastMute;   // 声音送 iPad
     int _busy; os_unfair_lock _pl; IOSurfaceRef _pending, _lastSurf; double _lastProcT; uint64_t _pendT, _curT; double _latSum, _latMax; int _latN; uint8_t _acc[NT];
     uint64_t *_HC, *_HS;
     @public CFMachPortRef _curTap; uint64_t _curHash;
@@ -396,7 +604,7 @@ static void vidClose(void) { int old = gVid; gVid = -1; if (old >= 0) close(old)
     uint32_t _frame;
     // —— 运动层（分层感知同步）——
     BOOL _motionOn;                       // 无线时开：持续在动的区域改走 HEVC
-    uint8_t _act[NT], _owned[NT]; float _heat[NT]; double _heatT; uint64_t _tileH[NT]; BOOL _vRealDirty, _needFull, _fastCodec, _skipUSBOnce; NSString *_watchRoute; NSArray *_watchIfs; int _pendFds[NCONN]; NSString *_pendRoute; double _usbSeenT; BOOL _skipUSBNetOnce; /* _fastCodec：这帧变化块多 → 用快的 LZ4（压缩时间比省下的流量更要紧） */ uint8_t _vChg[NT];   // _vChg：视频期间真的变过的块（补全时优先）   // _heat：每块最近的变化频度（按时间衰减，时间常数 100ms）         // 每块变化历史（位）/ 当前是否归 HEVC
+    uint8_t _act[NT], _owned[NT]; float _heat[NT]; double _heatT; uint64_t _tileH[NT]; BOOL _vRealDirty, _needFull, _fastCodec, _skipUSBOnce; NSString *_watchRoute; NSArray *_watchIfs; int _pendFds[NCONN]; NSString *_pendRoute; double _usbSeenT; BOOL _skipUSBNetOnce, _hbSeen, _skipLANOnce; double _lastRx; /* _fastCodec：这帧变化块多 → 用快的 LZ4（压缩时间比省下的流量更要紧） */ uint8_t _vChg[NT];   // _vChg：视频期间真的变过的块（补全时优先）   // _heat：每块最近的变化频度（按时间衰减，时间常数 100ms）         // 每块变化历史（位）/ 当前是否归 HEVC
     int _oX, _oY, _oW, _oH, _sentOX, _sentOY, _sentOW, _sentOH;   // 当前归属矩形（像素，按块对齐）/ 上次告诉 iPad 的
     uint32_t _regionId; double _lastActiveT, _shrinkSince;
     VTCompressionSessionRef _venc; int _vSessW, _vSessH, _vEncW, _vEncH; volatile BOOL _vNeedKey;
@@ -892,7 +1100,7 @@ static void vencCB(void *ref, void *src, OSStatus st, VTEncodeInfoFlags fl, CMSa
     VTSessionSetProperty(_venc, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFTypeRef)@(br));
     VTSessionSetProperty(_venc, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)@[@(br / 8 * 3 / 2), @1]);
     // 每 12 帧（约 100ms）一个关键帧：Wi‑Fi 成串丢包时，卡顿最长不超过 100ms，不必等请求往返（VideoToolbox 解码器缺参考帧不能硬解）
-    VTSessionSetProperty(_venc, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFTypeRef)@(getenv("GOP") ? atoi(getenv("GOP")) : gFullVid ? (int)gFpsWifi : MAX(6, (int)(gFpsWifi / 8))));   // 整屏关键帧大：1 秒一个，丢包靠 iPad 请求关键帧   // 约 125ms 一个关键帧
+    VTSessionSetProperty(_venc, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFTypeRef)@(getenv("GOP") ? atoi(getenv("GOP")) : gFullVid ? (int)gFpsWifi * 3 : MAX(6, (int)(gFpsWifi / 8))));   // 整屏关键帧大：1 秒一个，丢包靠 iPad 请求关键帧   // 约 125ms 一个关键帧
     VTSessionSetProperty(_venc, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
     VTSessionSetProperty(_venc, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_P3_D65);
     VTSessionSetProperty(_venc, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
@@ -927,6 +1135,10 @@ static void vencCB(void *ref, void *src, OSStatus st, VTEncodeInfoFlags fl, CMSa
     uint32_t meta[6] = {_regionId, (uint32_t)_oX, (uint32_t)_oY, (uint32_t)w, (uint32_t)h, (uint32_t)((cw << 16) | ch)};
     NSData *m = [NSData dataWithBytes:meta length:sizeof meta];
     NSDictionary *props = nil; if (_vNeedKey) { props = @{(id)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES}; _vNeedKey = NO; }
+    if (gVidBrDirty) { gVidBrDirty = NO; int br = gVidMbps * 1000 * 1000;
+        VTSessionSetProperty(_venc, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFTypeRef)@(br));
+        VTSessionSetProperty(_venc, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)@[@(br / 8 * 3 / 2), @1]);
+        VTSessionSetProperty(_venc, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFTypeRef)@(gFpsWifi)); }
     VTCompressionSessionEncodeFrame(_venc, pb, CMTimeMake(++_vFrames, 120), kCMTimeInvalid, (__bridge CFDictionaryRef)props, (void *)CFBridgingRetain(m), NULL);
     CVPixelBufferRelease(pb);
 }
@@ -951,7 +1163,8 @@ static void vencCB(void *ref, void *src, OSStatus st, VTEncodeInfoFlags fl, CMSa
     // 交给独立发送队列：编码回调线程绝不被网络节奏拖住（否则编码器缓冲池耗尽、悄悄丢帧）
     if (_vQueued > 4 && !key) { _vDropped++; _vNeedKey = YES; return; }   // 网络跟不上：丢旧的非关键帧，下一帧出关键帧
     __sync_fetch_and_add(&_vQueued, 1);
-    dispatch_async(_vSendQ, ^{ vidSendFrame(o.bytes, (uint32_t)o.length); __sync_fetch_and_sub(&self->_vQueued, 1); });
+    double tEnc = vnow(); uint32_t ts = (uint32_t)(uint64_t)(tEnc * 1000) & 0xFFFFFF;
+    dispatch_async(_vSendQ, ^{ vidSendFrame(o.bytes, (uint32_t)o.length, ts, tEnc); __sync_fetch_and_sub(&self->_vQueued, 1); });
     _vBytes += o.length; _vFrames2++; if (key) _vKeys++;
 }
 
@@ -1242,6 +1455,93 @@ static void initKeymap(void) {
     CGEventPost(kCGHIDEventTap, e); CFRelease(e);
 }
 
+/// iPad 每 2 秒的无线回报：[u16 卡顿][u16 抖动95分位ms][u16 丢帧][u16 断音][u16 播放延迟ms][u16 帧间隔95分位ms][u16 显示帧数]
+- (void)onWifiStats:(const uint8_t *)q {
+    uint16_t v[7]; memcpy(v, q, 14);
+    int stall = v[0], jit = v[1], lost = v[2], under = v[3], dly = v[4], ivp = v[5], shown = v[6];
+    double now = CFAbsoluteTimeGetCurrent();
+    BOOL bad = stall >= 2 || lost >= 2 || under >= 1 || (shown > 20 && ivp > 60);
+    BOOL good = !stall && !lost && !under && (shown < 20 || ivp < 1.6e3 / gFpsWifi);   // 抖动已被 iPad 的播放延迟吸收，不再拿它判断
+    int lv = gWLevel;
+    if (bad) { gWGood = 0; if (lv < 3 && now - gWChanged > 4) lv++; }
+    else if (good) { if (++gWGood >= 5 && lv > 0 && now - gWChanged > 10) { lv--; gWGood = 0; } }
+    else gWGood = 0;
+    if (lv != gWLevel || shown || stall || under)
+        LOG(@"无线状况：卡顿 %d，抖动 %dms，丢帧 %d，断音 %d，播放延迟 %dms，帧间隔 %dms（95%%）｜Mac 排队最长 %.0fms、发一帧最长 %.0fms｜档位 %d → %d", stall, jit, lost, under, dly, ivp, gVQWait * 1000, gVSendT * 1000, gWLevel, lv);
+    gVQWait = gVSendT = 0;
+    if (lv != gWLevel) { gWLevel = lv; gWChanged = now;
+        gFpsWifi = MIN(gFpsWifiMax, kWLv[lv].fps); gVidMbps = MIN(gVidMbpsMax, kWLv[lv].mbps); gVidRate = gVidMbps * 1e6 / 8 * 5; gVidBrDirty = YES;
+        LOG(@"无线档位 %d：%.0f 帧 / %d Mbps（%@）", lv, gFpsWifi, gVidMbps, bad ? @"网络变差，降一档求稳" : @"一直稳定，升一档"); }
+}
+
+/// 声音：无线线路 + iPad 前台是 PadView + 设置开着 → 截取并发送；否则停止（Mac 喇叭自动恢复）
+- (void)audioCheck {
+    if (_audioTick++ % 5 == 0) { CFPreferencesAppSynchronize(CFSTR("com.ipadbook.settings"));
+        CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("audioToIPad"), CFSTR("com.ipadbook.settings"));
+        _audioPref = v ? CFBooleanGetValue(v) : YES; if (v) CFRelease(v); }
+    BOOL want = _fd[0] >= 0 && gWirelessCodec && _padActive && _audioPref && !getenv("NOAUDIO");
+    if (_audioOn) { float v; int m;   // 声音在 iPad 上播：Mac 音量一变就同步给 iPad（Mac 的音量键照常用，两边一起变）
+        if (macVolume(&v, &m) && (fabsf(v - _lastVol) > 0.004f || m != _lastMute)) { uint8_t b[5]; memcpy(b, &v, 4); b[4] = m; [self sendCtl:31 bytes:b len:5]; _lastVol = v; _lastMute = m;
+            LOG(@"音量同步给 iPad：%.0f%%%@", v * 100, m ? @"（静音）" : @""); } }
+    if (want == _audioOn) return;
+    if (want) { if (!audioStart()) { _audioPref = NO; return; }   // 启动失败：这一秒不再重试
+        _audioOn = YES; _lastVol = -1; _lastMute = -1; [@"1" writeToFile:audioFlagPath() atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        int g = ++_aGen; NSThread *t = [[NSThread alloc] initWithBlock:^{ [self audioSender:g]; }]; t.qualityOfService = NSQualityOfServiceUserInteractive; [t start]; }
+    else { _audioOn = NO; audioStop(); [NSFileManager.defaultManager removeItemAtPath:audioFlagPath() error:nil];
+        LOG(@"声音截取停止（%@），声音回到 Mac 喇叭", _fd[0] < 0 ? @"断线" : !gWirelessCodec ? @"有线" : !_padActive ? @"iPad 模式" : @"设置关闭"); }
+}
+/// 每 10ms 一包：[u32 采样率][u32 序号][int16 立体声 × N]；全静音的包不发（iPad 端自然断流、省电省带宽）
+- (void)audioSender:(int)gen {
+    uint32_t per = (uint32_t)(gArRate / 100); int16_t pkt[6 + 960 * 2];
+    while (_audioOn && gen == _aGen) {   // 快速关了又开：旧线程自动退出
+        usleep(4000);
+        uint64_t w = atomic_load(&gArW), r = atomic_load(&gArR);
+        if (w - r > (uint64_t)(gArRate * 0.25)) r = w - per * 5;   // 线路卡住积压了：只留最近 50ms
+        while (w - r >= per && per <= 960 && _audioOn) {
+            int16_t *s = pkt + 6; BOOL silent = YES;
+            for (uint32_t i = 0; i < per; i++) { size_t k = (size_t)((r + i) % AR_FRAMES) * 2; s[2 * i] = gAR[k]; s[2 * i + 1] = gAR[k + 1]; silent &= !gAR[k] && !gAR[k + 1]; }
+            r += per;
+            if (silent) continue;
+            uint32_t rate = (uint32_t)gArRate, seq = _aSeq++;
+            uint32_t ts = (uint32_t)(uint64_t)((vnow() - (double)(w - r) / gArRate) * 1000) & 0xFFFFFF;   // 这包最后一个采样的截取时刻
+            pkt[0] = rate & 0xFFFF; pkt[1] = rate >> 16; pkt[2] = seq & 0xFFFF; pkt[3] = seq >> 16; pkt[4] = ts & 0xFFFF; pkt[5] = ts >> 16;   // 小端，和 iPad 一致
+            [self sendCtl:28 bytes:pkt len:12 + per * 4];
+            if (seq % 1000 == 999) LOG(@"声音：已发给 iPad %u 包（每包 10ms）", seq + 1);
+        }
+        atomic_store(&gArR, r);
+    }
+}
+
+/// 密码键盘：[8 字节计数][密文][16 字节校验]，明文 [kind][UTF‑8]；kind 1 文字 / 2 删除 / 3 回车。内容绝不写日志
+- (void)onSecureKey:(const uint8_t *)q len:(int)n {
+    if (!_kpKey) { NSData *k = [NSData dataWithContentsOfFile:[@"~/Documents/Scripts/padlink/host/keypad.key" stringByExpandingTildeInPath]];
+        if (k.length != 32) { LOG(@"密码键盘：缺少密钥文件，忽略"); return; } _kpKey = k; }
+    int ct = n - 8 - 16; if (ct < 1 || ct > 40) return;
+    uint8_t tag[32]; kpTag(_kpKey.bytes, q, 8 + ct, tag);
+    if (timingsafe_bcmp(tag, q + 8 + ct, 16)) { LOG(@"密码键盘：校验不通过，丢弃"); return; }
+    uint64_t c = 0; for (int i = 0; i < 8; i++) c = c << 8 | q[i];
+    if (c <= _kpLast) { LOG(@"密码键盘：重复的消息，丢弃"); return; }
+    _kpLast = c;
+    uint8_t pt[48]; kpCrypt(_kpKey.bytes, q, q + 8, pt, ct);
+    if (pt[0] == 2) [self tapKey:51 flags:0];
+    else if (pt[0] == 3) [self tapKey:36 flags:0];
+    else if (pt[0] == 1) {
+        NSString *s = [[NSString alloc] initWithBytes:pt + 1 length:ct - 1 encoding:NSUTF8StringEncoding];
+        [s enumerateSubstringsInRange:NSMakeRange(0, s.length) options:NSStringEnumerationByComposedCharacterSequences usingBlock:^(NSString *ch, NSRange a, NSRange b, BOOL *stop) {
+            unichar u = [ch characterAtIndex:0]; const char *p;
+            if (ch.length == 1 && u > 0 && u < 128 && (p = strchr(kUSPlain, u)) && u != 1) [self tapKey:(CGKeyCode)(p - kUSPlain) flags:0];
+            else if (ch.length == 1 && u > 0 && u < 128 && (p = strchr(kUSShift, u)) && u != 1) [self tapKey:(CGKeyCode)(p - kUSShift) flags:kCGEventFlagMaskShift];
+            else { unichar buf[8]; NSUInteger L = MIN(ch.length, 8); [ch getCharacters:buf range:NSMakeRange(0, L)];   // 其他字符：直接按 Unicode 发
+                for (int d = 1; d >= 0; d--) { CGEventRef e = CGEventCreateKeyboardEvent(self->_src, 0, d); CGEventKeyboardSetUnicodeString(e, L, buf); CGEventPost(kCGHIDEventTap, e); CFRelease(e); } } }];
+    }
+    memset(pt, 0, sizeof pt);
+}
+- (void)tapKey:(CGKeyCode)k flags:(CGEventFlags)f {
+    if (f & kCGEventFlagMaskShift) { CGEventRef e = CGEventCreateKeyboardEvent(_src, 56, true); CGEventSetFlags(e, kCGEventFlagMaskShift); CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
+    for (int d = 1; d >= 0; d--) { CGEventRef e = CGEventCreateKeyboardEvent(_src, k, d); CGEventSetFlags(e, f); CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
+    if (f & kCGEventFlagMaskShift) { CGEventRef e = CGEventCreateKeyboardEvent(_src, 56, false); CGEventSetFlags(e, 0); CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
+}
+
 /// keytap 转来的原始按键：[u8 down][u16 page][u16 usage]
 - (void)onRawKey:(const uint8_t *)b {
     BOOL down = b[0]; int page = (b[1] << 8) | b[2], usage = (b[3] << 8) | b[4];
@@ -1281,9 +1581,10 @@ static void initKeymap(void) {
             uint32_t len = ((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) - 1;
             if (len > sizeof b || (len && recv(fd, b, len, MSG_WAITALL) != (ssize_t)len)) break;
             uint8_t type = h[4]; NSData *d = [NSData dataWithBytes:b length:len];
+            self->_lastRx = CFAbsoluteTimeGetCurrent(); if (type == 24) { self->_hbSeen = YES; continue; }   // 心跳
             dispatch_async(self->_inQ, ^{
                 const uint8_t *q = d.bytes; NSUInteger n = d.length;
-                switch (type) { case 10: if (n >= 8) [self onPointer:q len:(int)n]; break; case 11: if (n >= 5) [self onScroll:q]; break; case 12: if (n >= 3) [self onKey:q]; break; case 13: if (n >= 5) [self onRawKey:q]; break; case 14: if (n >= 2) [self onPenProximity:q]; break; case 15: if (n >= 6) [self onGesture:q]; break; case 23: self->_vNeedKey = YES; break; }
+                switch (type) { case 10: if (n >= 8) [self onPointer:q len:(int)n]; break; case 11: if (n >= 5) [self onScroll:q]; break; case 12: if (n >= 3) [self onKey:q]; break; case 13: if (n >= 5) [self onRawKey:q]; break; case 14: if (n >= 2) [self onPenProximity:q]; break; case 15: if (n >= 6) [self onGesture:q]; break; case 23: self->_vNeedKey = YES; break; case 27: [self onSecureKey:q len:(int)n]; break; case 30: if (n >= 1) self->_padActive = q[0] != 0; break; case 32: if (n >= 14) [self onWifiStats:q]; break; }
             });
         }
         dispatch_async(self->_inQ, ^{ [self releaseAll]; });
@@ -1366,6 +1667,8 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
 }
 
 - (void)connectLoop {
+    [NSFileManager.defaultManager removeItemAtPath:audioFlagPath() error:nil];
+    { static pthread_t lt; pthread_create(&lt, NULL, lanResolver, NULL); }   // 后台按名字找 iPad 的家里网络地址
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         while (1) {
             if (self->_fd[0] < 0) {
@@ -1379,7 +1682,8 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
                     goto linked;
                 }
                 // 1) 原生 USB 网卡（两条连接分别走不同网卡）
-                BOOL skipUSB = self->_skipUSBOnce; self->_skipUSBOnce = NO;   // 刚拔线：这一轮直接走无线，不去等 USB 超时
+                BOOL skipUSB = self->_skipUSBOnce; self->_skipUSBOnce = NO;
+                BOOL skipLAN = self->_skipLANOnce; self->_skipLANOnce = NO;   // 家里网络刚断（心跳超时）：这一轮不试它，直接 AWDL   // 刚拔线：这一轮直接走无线，不去等 USB 超时
                 BOOL skipNet = self->_skipUSBNetOnce; self->_skipUSBNetOnce = NO;
                 if (!getenv("NOUSB") && !getenv("NOUSBNET") && !skipUSB && (!skipNet || self->_pendRoute)) {
                     Peer pe[4]; int np = 0;
@@ -1399,14 +1703,19 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
                 if (!ok) {
                     for (int c = 0; c < NCONN; c++) if (fds[c] >= 0) close(fds[c]);
                     ok = YES; route = @"LAN";
-                    if (!getenv("NOLAN")) for (int c = 0; c < NCONN; c++) { fds[c] = connectTCP(gIPadHost); if (fds[c] < 0) ok = NO; }
+                    if (skipLAN) ok = NO;
+                    else if (!getenv("NOLAN")) for (int c = 0; c < NCONN; c++) { { char ip[INET_ADDRSTRLEN]; lanIP(ip); fds[c] = connectTCP(ip); } if (fds[c] < 0) ok = NO; }
                     else ok = NO;
                 }
-                if (!ok) {   // 没有 USB、也不在同一个局域网：走 AWDL 点对点直连
+                if (!ok) {   // 没有 USB、也不在同一个局域网：走 AWDL 点对点直连（失败后 10 秒内不再试，免得反复唤醒 AWDL 干扰 Wi‑Fi）
                     for (int c = 0; c < NCONN; c++) if (fds[c] >= 0) { close(fds[c]); fds[c] = -1; }
-                    struct sockaddr_in6 a6; ok = resolveAWDL(&a6); route = @"AWDL";
-                    if (ok) { char ip[64]; inet_ntop(AF_INET6, &a6.sin6_addr, ip, sizeof ip); LOG(@"AWDL peer %s%%awdl0 port %d", ip, ntohs(a6.sin6_port)); }
-                    for (int c = 0; ok && c < NCONN; c++) { fds[c] = connectAddr6T(&a6, 3); if (fds[c] < 0) ok = NO; }
+                    static double lastFail; route = @"AWDL"; ok = NO;
+                    if (!getenv("NOAWDL") && (skipLAN || CFAbsoluteTimeGetCurrent() - lastFail > 2)) {   // 失败后 2 秒再试（以前 10 秒，AWDL 发现时有时无，等太久）
+                        double t0 = CFAbsoluteTimeGetCurrent(); ok = YES;
+                        for (int c = 0; ok && c < NCONN; c++) { fds[c] = awdlConnectTCP(c == 0 ? 6 : 3); if (fds[c] < 0) ok = NO; }   // 第一条多等一会儿让 AWDL 发现对方
+                        if (ok) LOG(@"AWDL 直连建立（%.1f 秒）", CFAbsoluteTimeGetCurrent() - t0);
+                        else { lastFail = CFAbsoluteTimeGetCurrent(); for (int c = 0; c < NCONN; c++) if (fds[c] >= 0) { close(fds[c]); fds[c] = -1; } }
+                    }
                 }
             linked:
                 if (ok) {
@@ -1433,6 +1742,7 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
                     BOOL wireless = [route isEqual:@"LAN"] || [route isEqual:@"AWDL"];
                     self->_motionOn = wireless || getenv("FORCEMOTION");   // 运动层：无线开，USB 关（带宽够，全无损）
                     if (self->_motionOn) vidOpen(f0, sess); else vidClose();
+                    self->_hbSeen = NO; self->_lastRx = CFAbsoluteTimeGetCurrent(); self->_lockSent = -1; self->_padActive = YES;   // 新连接：重发锁屏状态；默认 iPad 在前台
                     LOG(@"link up via %@ x%d%@", route, NCONN, self->_motionOn ? @"（运动层开）" : @"");
                     [self readCtl:f0];
                     self->_curHash = 0;   // 新连接：重发光标形状
@@ -1453,6 +1763,7 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
                         LOG(@"USB 连接已预先建好（%.0fms）", (CFAbsoluteTimeGetCurrent() - t0) * 1000);
                     } else for (int c = 0; c < NCONN; c++) if (f[c] >= 0) close(f[c]);
                 }
+                else if (routeRank(self->_route) > 2 && !getenv("NOLAN")) { char ip[INET_ADDRSTRLEN]; lanIP(ip); int t = connectTCP(ip); if (t >= 0) { close(t); better = 1; } }   // AWDL → 家里网络恢复了就换回去
                 else if (routeRank(self->_route) > 1 && !getenv("NOUSB")) {
                     // 插线后 usbmux 比 USB 网卡早几秒出现：先别急着切到较慢的 usbmux，等 USB 网卡；8 秒后网卡还没有才用 usbmux
                     int t = connectUSB();
@@ -1468,6 +1779,16 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
             // 连着 USB 网卡时每 0.2 秒看一眼网卡：一拔线马上断开并改走无线（不用等发送缓冲堆满、写超时）
             for (int k = 0; k < 5; k++) {
                 usleep(200000);
+                if (self->_fd[0] >= 0) { int L = screenLocked();   // 锁屏状态变了就告诉 iPad（显示 / 收起密码键盘按钮）
+                    if (L != self->_lockSent) { uint8_t b = L; [self sendCtl:26 bytes:&b len:1]; if (self->_lockSent >= 0 || L) LOG(L ? @"Mac 锁屏 → iPad 显示密码键盘按钮" : @"Mac 已解锁"); self->_lockSent = L; } }
+                [self audioCheck];
+                // 心跳：iPad 每 0.25 秒报一次平安；1.2 秒收不到 = 这条线路断了（Wi‑Fi 掉线、走出范围），立刻换线路
+                if (self->_fd[0] >= 0 && self->_hbSeen && CFAbsoluteTimeGetCurrent() - self->_lastRx > 1.2) {
+                    NSString *r = self->_route; if ([r isEqual:@"LAN"]) self->_skipLANOnce = YES;   // 家里网络断了：下一轮直接试 AWDL
+                    for (int c = 0; c < NCONN; c++) if (self->_fd[c] >= 0) shutdown(self->_fd[c], SHUT_RDWR);
+                    dispatch_sync(self->_workQ, ^{ [self dropLink:[NSString stringWithFormat:@"心跳超时（%@ 上 1.2 秒没回应）", r]]; });
+                    break;
+                }
                 NSString *r = self->_route;
                 if (self->_fd[0] >= 0 && [r hasPrefix:@"USBNET("]) {
                     NSString *ifs = [r substringWithRange:NSMakeRange(7, r.length - 8)]; BOOL gone = NO;
@@ -1499,11 +1820,11 @@ static CGEventRef cursorTapCB(CGEventTapProxy p, CGEventType t, CGEventRef e, vo
     gVerify = [[NSUserDefaults.alloc initWithSuiteName:@"com.ipadbook.padhost"] boolForKey:@"verify"];
     { NSUserDefaults *ud = [NSUserDefaults.alloc initWithSuiteName:@"com.ipadbook.padhost"];
       if ([ud doubleForKey:@"fpsWifi"] > 0) gFpsWifi = [ud doubleForKey:@"fpsWifi"]; if ([ud doubleForKey:@"fpsUsb"] > 0) gFpsUsb = [ud doubleForKey:@"fpsUsb"];
-      if ([ud stringForKey:@"ipadUDID"].length) kUDID = strdup([ud stringForKey:@"ipadUDID"].UTF8String);
-      if ([ud stringForKey:@"ipadHost"].length) gIPadHost = strdup([ud stringForKey:@"ipadHost"].UTF8String);
       if (getenv("FPSWIFI")) gFpsWifi = atof(getenv("FPSWIFI"));
+      gFpsWifiMax = gFpsWifi;
+      if ([ud stringForKey:@"ipadUDID"].length) kUDID = strdup([ud stringForKey:@"ipadUDID"].UTF8String);
       if ([ud objectForKey:@"fullVideo"]) gFullVid = [ud boolForKey:@"fullVideo"]; if (getenv("FULLVID")) gFullVid = atoi(getenv("FULLVID"));
-      if ([ud integerForKey:@"vidMbps"] > 0) gVidMbps = (int)[ud integerForKey:@"vidMbps"]; if ([ud integerForKey:@"wifiSndKB"] > 0) gWifiSndKB = (int)[ud integerForKey:@"wifiSndKB"];
+      if ([ud integerForKey:@"vidMbps"] > 0) gVidMbps = (int)[ud integerForKey:@"vidMbps"]; gVidMbpsMax = gVidMbps; gVidRate = gVidMbps * 1e6 / 8 * 5; if ([ud integerForKey:@"wifiSndKB"] > 0) gWifiSndKB = (int)[ud integerForKey:@"wifiSndKB"];
       if ([ud doubleForKey:@"vidScale"] > 0) gVidScale = [ud doubleForKey:@"vidScale"]; if (getenv("VIDSCALE")) gVidScale = atof(getenv("VIDSCALE")); }
     [NSTimer scheduledTimerWithTimeInterval:3 repeats:YES block:^(NSTimer *t) {
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(), dt = now - self->_statT;

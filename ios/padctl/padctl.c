@@ -12,6 +12,24 @@
 #include <signal.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <dlfcn.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach_time.h>
+
+// 模拟 iPad 实体音量键（消费类 HID：0xE9 音量+、0xEA 音量−、0xE2 静音）：iPad 显示自己的音量提示，和按实体键一样
+static void volKey(uint32_t usage) {
+    static void *(*cCreate)(void *); static void *(*eCreate)(void *, uint64_t, uint32_t, uint32_t, int, uint32_t);
+    static void (*eSender)(void *, uint64_t); static void (*cDispatch)(void *, void *); static void *client;
+    if (!client) { void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW); if (!h) return;
+        cCreate = dlsym(h, "IOHIDEventSystemClientCreate"); eCreate = dlsym(h, "IOHIDEventCreateKeyboardEvent");
+        eSender = dlsym(h, "IOHIDEventSetSenderID"); cDispatch = dlsym(h, "IOHIDEventSystemClientDispatchEvent");
+        if (!cCreate || !eCreate || !cDispatch) return; client = cCreate(NULL); if (!client) return; }
+    for (int down = 1; down >= 0; down--) {
+        void *e = eCreate(NULL, mach_absolute_time(), 0x0C, usage, down, 0); if (!e) return;
+        if (eSender) eSender(e, 0x8000000817319372ULL);
+        cDispatch(client, e); CFRelease(e);
+    }
+}
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -73,7 +91,7 @@ static int listenOn(int v6, int port) {
     }
     return s;
 }
-/// 只接受：本机（usbmux 进来也是本机）、链路本地（USB 网卡 / AWDL）、私有局域网地址
+/// 只接受：本机（usbmux 进来也是本机）、链路本地（USB 网卡 / AWDL）、Mac 的局域网和 WireGuard 地址
 static int allowed(struct sockaddr_in6 *a) {
     const uint8_t *b = a->sin6_addr.s6_addr;
     if (IN6_IS_ADDR_LOOPBACK(&a->sin6_addr) || IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr)) return 1;
@@ -132,7 +150,9 @@ static void *macClient(void *x) {
         len += r; buf[len] = 0; char *nl;
         while ((nl = strchr(buf, '\n'))) {
             *nl = 0;
-            if (!strcmp(buf, "open")) { logf_("Mac 请求：打开 PadView"); deliberate = 0; spawnOpen(); }
+            if (!strncmp(buf, "vol ", 4)) { volKey(!strcmp(buf + 4, "up") ? 0xE9 : !strcmp(buf + 4, "down") ? 0xEA : 0xE2); }   // Mac 模式 + 无线时 Mac 的音量键
+            else if (!strcmp(buf, "ping")) { char m[16]; int n = snprintf(m, sizeof m, "pong %d\n", front); send(fd, m, n, MSG_DONTWAIT); }   // Mac 的控制通道心跳
+            else if (!strcmp(buf, "open")) { logf_("Mac 请求：打开 PadView"); deliberate = 0; spawnOpen(); }
             else if (!strcmp(buf, "home")) { deliberate = 1;
                 logf_("Mac 请求：PadView 退后台");
                 pthread_mutex_lock(&mu); if (viewFd >= 0) send(viewFd, "home\n", 5, MSG_DONTWAIT); pthread_mutex_unlock(&mu);

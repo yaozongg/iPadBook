@@ -12,12 +12,43 @@
 #import <os/lock.h>
 #import <pthread.h>
 #import <dns_sd.h>
+#include <ifaddrs.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreVideo/CoreVideo.h>
 #import <mach/mach.h>
 #import <dlfcn.h>
 #import <arm_acle.h>
 #import <netinet6/in6.h>
+#import <CommonCrypto/CommonCrypto.h>
+#import <AVFoundation/AVFoundation.h>
+#import <MediaPlayer/MediaPlayer.h>
+
+// ── Mac 的声音（无线时）：收到的 PCM 进环形缓冲，先攒约 60ms 再播（流畅优先，网络抖一下不断音）；
+//    真的断音了就把缓冲加 20ms（最多 250ms），15 秒没断过再慢慢减回去（最少 50ms）
+#define PR_FRAMES 96000
+static int16_t gPR[PR_FRAMES * 2];
+static _Atomic uint64_t gPrW, gPrR;
+static volatile double gPrLastPkt, gPrLastUnder;
+static volatile uint32_t gPrTarget; static volatile int gPrBuffering = 1;
+static volatile float gPrGain = 1;   // Mac 静音时为 0
+
+// ── 密码键盘：Mac 锁屏时用 iPad 系统键盘输入密码。按键用两端共享的 32 字节密钥加密（AES‑256‑CTR + HMAC‑SHA256），
+//    格式 [8 字节递增计数][密文][16 字节校验]；密钥文件 /var/jb/etc/padview.keypad（Mac 端 padlink/host/keypad.key）
+static void kpDerive(const uint8_t *psk, const char *label, uint8_t out[32]) { CCHmac(kCCHmacAlgSHA256, psk, 32, label, strlen(label), out); }
+static void kpCrypt(const uint8_t *psk, const uint8_t ctr[8], const uint8_t *in, uint8_t *out, size_t n) {
+    uint8_t k[32], iv[16] = {0}; kpDerive(psk, "ipadbook-keypad-enc", k); memcpy(iv, ctr, 8);
+    CCCryptorRef r; size_t mv;
+    if (CCCryptorCreateWithMode(kCCEncrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding, iv, k, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &r) == kCCSuccess) { CCCryptorUpdate(r, in, n, out, n, &mv); CCCryptorRelease(r); }
+    memset(k, 0, sizeof k); }
+static void kpTag(const uint8_t *psk, const uint8_t *msg, size_t n, uint8_t out[32]) { uint8_t k[32]; kpDerive(psk, "ipadbook-keypad-mac", k); CCHmac(kCCHmacAlgSHA256, k, 32, msg, n, out); memset(k, 0, sizeof k); }
+
+/// 密码输入框：永远保持空（字符一敲就加密发走），删除键在空框里也要能发出去
+@interface KPField : UITextField
+@property (copy) void (^onDelete)(void);
+@end
+@implementation KPField
+- (void)deleteBackward { if (self.onDelete) self.onDelete(); }
+@end
 
 enum { W = 2732, H = 2048, T = 128, COLS = (W + T - 1) / T, ROWS = (H + T - 1) / T, NT = COLS * ROWS };
 static os_log_t L;
@@ -44,11 +75,29 @@ typedef struct { uint32_t seq; uint32_t len; int nfrag, slot, got, done, maxIdx;
 static UMsg gU[UMAX];
 // —— 运动层视频（UDP 7128）——
 enum { VCH = 1384, VGP = 4 };
-typedef struct { uint32_t seq; int nfrag, got; uint8_t *buf, *have, *par, *parHave; uint32_t len; double t0; } VFrag;
+typedef struct { uint32_t seq; int nfrag, got; uint8_t *buf, *have, *par, *parHave; uint32_t len; double t0; uint32_t ts; } VFrag;   // ts = Mac 编码完成时刻（毫秒，低 24 位）
 static VFrag gVF[64]; static uint32_t gVNext = 1, gVSess; static BOOL gVBroken = YES;
 static VTDecompressionSessionRef gDec; static CMVideoFormatDescriptionRef gDecFmt; static CVMetalTextureCacheRef gTexCache;
-static volatile int gOX, gOY, gOW, gOH; static volatile uint32_t gORegion;   // TCP 宣布的归属矩形：HEVC 像素只写在这里面
-static uint64_t gVidFrames, gVidLost, gVidPkts2;
+static volatile int gOX, gOY, gOW, gOH; static volatile uint32_t gORegion; static volatile double gMotionSince;   // TCP 宣布的归属矩形：HEVC 像素只写在这里面
+static uint64_t gVidFrames, gVidLost, gVidPkts2, gVDone, gVDecIn, gVKeyWait, gVDecErr, gVSkip; static int gVDecErrSt;   // 视频层各环节计数（排查用）
+// ── 统一播放时钟（无线，流畅优先）：画面和声音都按「Mac 时间戳 + 固定延迟 D」播放。
+//    D = 最近 3 秒网络抖动的 95 分位 + 12ms（30–150ms），升得快降得慢；Wi‑Fi 抖动被 D 吸收，帧间隔均匀，声画用同一个 D 自然对齐
+typedef struct { int32_t mins[10]; int64_t minSec[10]; int16_t rec[256]; uint32_t recN; double lastT; } Jit;
+static Jit gVJ, gAJ;
+static volatile double gPlayD = 0.05, gPrExtra;   // 声音额外缓冲：真的断音时临时加，稳定后慢慢退
+static uint32_t gPrUnderN, gVStall, gVLost2; static double gVLastShow; static uint16_t gVInt[64]; static uint32_t gVIntN;
+static int32_t tsRel(uint32_t ts24, double nowS) {
+    uint32_t nowMs = (uint32_t)(uint64_t)(nowS * 1000) & 0xFFFFFF; int32_t d = (int32_t)((nowMs - ts24) & 0xFFFFFF); if (d & 0x800000) d -= 0x1000000; return d; }
+static int32_t jitAdd(Jit *j, int32_t rel, double nowS) {   // 返回这一包比「最快那包」晚了多少毫秒
+    int64_t sec = (int64_t)nowS; int k = (int)(sec % 10);
+    if (j->minSec[k] != sec) { j->minSec[k] = sec; j->mins[k] = rel; } else if (rel < j->mins[k]) j->mins[k] = rel;
+    int32_t base = INT32_MAX; for (int i = 0; i < 10; i++) if (sec - j->minSec[i] < 10 && j->mins[i] < base) base = j->mins[i];
+    int32_t jit = rel - base; if (jit < 0) jit = 0; j->rec[j->recN++ & 255] = (int16_t)MIN(jit, 32000); j->lastT = nowS; return jit; }
+static int cmpI16(const void *a, const void *b) { return *(const int16_t *)a - *(const int16_t *)b; }
+static int jitP95(Jit *j, double nowS) {
+    if (!j->recN || nowS - j->lastT > 3) return -1;
+    int n = (int)MIN(j->recN, 256u); int16_t v[256]; memcpy(v, j->rec, n * 2); qsort(v, n, 2, cmpI16); return v[n * 95 / 100]; }
+
 static void vfFree(VFrag *f) { free(f->buf); free(f->have); free(f->par); free(f->parHave); memset(f, 0, sizeof *f); }
 static double gUNackAt[UMAX];   // 每个序号上次请求重传的时间（限频，防止重传风暴）
 static uint64_t gUFec, gUNackSent, gUPkts;
@@ -81,7 +130,7 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
 + (Class)layerClass { return CAMetalLayer.class; }
 @end
 
-@interface VC : UIViewController <UIPointerInteractionDelegate>
+@interface VC : UIViewController <UIPointerInteractionDelegate, UITextFieldDelegate>
 @end
 
 @implementation VC {
@@ -89,6 +138,10 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
     id<MTLCommandQueue> _q;
     id<MTLTexture> _canvas;
     CAMetalLayer *_ml;
+    AVAudioEngine *_aEng; MPVolumeView *_volView; uint32_t _aRate; double _aOutLat;
+    NSMutableArray *_avQ; NSCondition *_avCond; double _avDelay, _avLastDue; BOOL _avOn;   // 影音同步
+    volatile uint32_t _aWantRate; NSTimer *_aIdle;   // Mac 的声音
+    UIButton *_kbBtn; KPField *_kpField; NSData *_kpKey; uint64_t _kpCtr; BOOL _macLocked;   // 密码键盘
     CADisplayLink *_link; atomic_int _rticks;
     UILabel *_hud;
     NSMutableArray *_parts; NSCondition *_cond; NSMutableArray *_q2[2]; uint64_t _moves;
@@ -212,10 +265,10 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
     _tapFd = -1; _appActive = YES;
     // 只有真正退到后台才停止上屏。系统有时会把还显示在屏幕上的 PadView 临时标成"非活跃"
     // （例如拔掉 USB 线时的 keyboardSuppression），这时必须照常刷新，否则画面会冻住直到重新激活
-    void (^fg)(NSNotification *) = ^(NSNotification *n) { atomic_store(&self->_inflight, 0); atomic_store(&self->_dirty, 1); self->_appActive = YES; os_log(L, "app %{public}@", n.name); };
+    void (^fg)(NSNotification *) = ^(NSNotification *n) { atomic_store(&self->_inflight, 0); atomic_store(&self->_dirty, 1); self->_appActive = YES; uint8_t a = 1; [self send:30 bytes:&a len:1]; os_log(L, "app %{public}@", n.name); };
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:fg];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:fg];
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { self->_appActive = NO; os_log(L, "app entered background"); }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { self->_appActive = NO; uint8_t a = 0; [self send:30 bytes:&a len:1]; [self audioStop]; os_log(L, "app entered background"); }];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { os_log(L, "app resign active (keep rendering while visible)"); }];
     // 诊断：记录被结束/场景断开（"突然退回 iPad 桌面"时能看出是谁、为什么）
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) { os_log_fault(L, "EXITDIAG app will terminate"); }];
@@ -273,6 +326,17 @@ static void uTryGroup(UMsg *m, int g) {   // 组内只缺 1 片且有校验片 �
         _stA = _stB = _stC = 0; _stN = 0;
         if (gUPkts) { pthread_mutex_lock(&gUMu); UMsg *nx = &gU[gUNext % UMAX]; int nxs = nx->seq == gUNext && nx->buf, got = nxs ? nx->got : 0, nf = nxs ? nx->nfrag : 0; uint32_t nn = gUNext, hh = gUHigh; pthread_mutex_unlock(&gUMu);
             os_log(L, "udp pkts %.0f/s, fec-recovered %llu, nack-sent %llu, waiting seq %u (%d/%d frags) high %u", gUPkts / dt, gUFec, gUNackSent, nn, got, nf, hh); gUPkts = 0; gUFec = 0; gUNackSent = 0; }
+        { double nowM = CACurrentMediaTime(); int pv = jitP95(&gVJ, nowM), pa = jitP95(&gAJ, nowM), p = MAX(pv, pa);
+          if (p >= 0) { double want = MIN(0.15, MAX(0.03, (p + 12) / 1000.0)); gPlayD = want > gPlayD ? want : MAX(want, gPlayD - 0.003); }   // 升得快、降得慢
+          if (gPrExtra > 0 && nowM - gPrLastUnder > 10) gPrExtra = MAX(0, gPrExtra - 0.005);
+          if (_aRate) gPrTarget = (uint32_t)(_aRate * (gPlayD + gPrExtra));
+          static int tk; if (++tk % 2 == 0) {   // [u16 卡顿次数][u16 抖动95分位ms][u16 丢帧][u16 断音][u16 D ms][u16 帧间隔95分位ms][u16 显示帧数/2s]
+              int n = (int)MIN(gVIntN, 64u); uint16_t iv[64]; memcpy(iv, gVInt, n * 2); int ip = 0;
+              if (n) { for (int i = 1; i < n; i++) for (int j = i; j > 0 && iv[j - 1] > iv[j]; j--) { uint16_t t2 = iv[j]; iv[j] = iv[j - 1]; iv[j - 1] = t2; } ip = iv[n * 95 / 100]; }
+              uint16_t st[7] = {(uint16_t)gVStall, (uint16_t)MAX(p, 0), (uint16_t)gVLost2, (uint16_t)gPrUnderN, (uint16_t)((gPlayD + gPrExtra) * 1000), (uint16_t)ip, (uint16_t)MIN(gVIntN, 65535u)};
+              [self send:32 bytes:(const uint8_t *)st len:sizeof st]; gVStall = gVLost2 = gPrUnderN = 0; gVIntN = 0; } }
+        if (gVidPkts2) os_log(L, "video stages: complete %llu, decode-in %llu, wait-key %llu, dec-err %llu (st %d), draw-skip %llu, playD %.0fms", gVDone, gVDecIn, gVKeyWait, gVDecErr, gVDecErrSt, gVSkip, gPlayD * 1000);
+        gVDone = gVDecIn = gVKeyWait = gVDecErr = gVSkip = 0;
         os_log(L, "motion layer: video %.0f fps, lost %llu, pkts %.0f/s, owned %dx%d", gVidFrames / dt, gVidLost, gVidPkts2 / dt, gOW, gOH); gVidFrames = 0; gVidLost = 0; gVidPkts2 = 0;
         os_log(L, "cursor-only presents %.0f/s, cursor recv->onscreen %.1f ms", _cursorPresents / dt, _curLatN ? _curLatSum / _curLatN * 1000 : 0); _cursorPresents = 0; _curLatSum = 0; _curLatN = 0;
         _frames = _ticks = _presents = _bytes = _moves = 0; atomic_store(&_rticks, 0); _latSum = 0; _latN = 0; _latMax = 0; _t0 = now;
@@ -363,12 +427,16 @@ typedef struct { uint32_t frame; NSData *data; } Part;
     int s = socket(AF_INET6, SOCK_STREAM, 0), one = 1, zero = 0;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
-    setsockopt(s, SOL_SOCKET, 0x1104 /* SO_RECV_ANYIF */, &one, sizeof one);
+    setsockopt(s, SOL_SOCKET, 0x1104 /* SO_RECV_ANYIF */, &one, sizeof one); setsockopt(s, SOL_SOCKET, 0x1113 /* SO_AWDL_UNRESTRICTED：允许走 AWDL（需 awdl.restricted 授权）*/, &one, sizeof one);
     struct sockaddr_in6 a = {.sin6_len = sizeof a, .sin6_family = AF_INET6, .sin6_port = htons(7120), .sin6_addr = in6addr_any};
     if (bind(s, (void *)&a, sizeof a) || listen(s, 4)) { os_log(L, "bind failed %d", errno); return; }
     // 在点对点链路上广播 _padview._tcp（没有路由器时 Mac 靠它找到 iPad）。
     // 放在独立队列：App 切后台时与 mDNSResponder 的连接会断，库内部会 sleep(1) 重试——绝不能在主线程上
     [self bonjourRegister];
+    [NSThread detachNewThreadWithBlock:^{ [self bonjourWatch]; }];
+    [NSThread detachNewThreadWithBlock:^{   // 心跳：每 0.25 秒告诉 Mac "我还在"（type 24）；Mac 1.2 秒收不到就立刻换线路，不用等发送超时
+        while (1) { @autoreleasepool { usleep(250000); if (self->_ctlFd >= 0) [self send:24 bytes:NULL len:0]; } }
+    }];
     while (1) { @autoreleasepool {   // 每轮用完的临时对象立即释放（之前不释放：每帧的数据和 GPU 命令一直堆着，几分钟涨到 1GB+，被系统结束）
         int fd = accept(s, NULL, NULL);
         if (fd < 0) continue;
@@ -394,23 +462,39 @@ static void regCB(DNSServiceRef r, DNSServiceFlags f, DNSServiceErrorType e, con
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), gDnsQ, ^{ [vc bonjourRegister]; });
     }
 }
+static BOOL gRegP2P;
+/// iPad 是否连着 Wi‑Fi 网络（en0 有正常的 IPv4 地址）
+static BOOL wifiJoined(void) {
+    struct ifaddrs *ia; BOOL yes = NO; if (getifaddrs(&ia)) return YES;
+    for (struct ifaddrs *p = ia; p; p = p->ifa_next) if (!strcmp(p->ifa_name, "en0") && p->ifa_addr && p->ifa_addr->sa_family == AF_INET) {
+        uint32_t a = ntohl(((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr); if ((a >> 16) != 0xA9FE) { yes = YES; break; } }   // 169.254 不算
+    freeifaddrs(ia); return yes;
+}
+/// 点对点（AWDL）广播：p2p=1 总开、p2p=0 总关；默认（不设）= 没连 Wi‑Fi 网络时才开。
+/// 连着路由器时关：AWDL 会让 Wi‑Fi 芯片分时跳频，实测让局域网成串丢包。
+/// 必须同时带 IncludeAWDL：只带 IncludeP2P 时系统走的是蓝牙通道（iPad 日志 "D2DBluetoothTransport"），这是 AWDL 直连以前一直不通的原因
 - (void)bonjourRegister {
     if (!gDnsQ) gDnsQ = dispatch_queue_create("bonjour", DISPATCH_QUEUE_SERIAL);
     dispatch_async(gDnsQ, ^{
+        int c = CONF("p2p", -1); BOOL p2p = c == 1 || (c == -1 && !wifiJoined());
+        if (gReg && p2p == gRegP2P) return;
         if (gReg) { DNSServiceRefDeallocate(gReg); gReg = NULL; }
-        // 点对点（AWDL）广播默认关：AWDL 会让 Wi‑Fi 芯片分时跳频，实测让局域网 UDP 成串丢包（10MB/s 时 6.1%→1.4%）
-        DNSServiceErrorType e = DNSServiceRegister(&gReg, CONF("p2p", 0) ? kDNSServiceFlagsIncludeP2P : 0, kDNSServiceInterfaceIndexAny, NULL /* 用设备自己的名字 */, "_padview._tcp",
+        gRegP2P = p2p;
+        DNSServiceErrorType e = DNSServiceRegister(&gReg, p2p ? (kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL) : 0, kDNSServiceInterfaceIndexAny, "iPad", "_padview._tcp",
                                                    NULL, NULL, htons(7120), 0, NULL, regCB, (__bridge void *)self);
         if (!e) DNSServiceSetDispatchQueue(gReg, gDnsQ); else gReg = NULL;
-        os_log(L, "bonjour register rc=%d", e);
+        os_log(L, "bonjour register rc=%d awdl=%d", e, p2p);
     });
+}
+- (void)bonjourWatch {   // 每 2 秒看一眼 Wi‑Fi 网络状态，变了就重新广播（开/关 AWDL）
+    while (1) { @autoreleasepool { sleep(2); int c = CONF("p2p", -1); BOOL p2p = c == 1 || (c == -1 && !wifiJoined()); if (p2p != gRegP2P) [self bonjourRegister]; } }
 }
 
 
 - (void)udpServe {
     int s = socket(AF_INET6, SOCK_DGRAM, 0), one = 1, zero = 0, rb = 8 << 20;
     setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
-    setsockopt(s, SOL_SOCKET, 0x1104 /* SO_RECV_ANYIF */, &one, sizeof one);
+    setsockopt(s, SOL_SOCKET, 0x1104 /* SO_RECV_ANYIF */, &one, sizeof one); setsockopt(s, SOL_SOCKET, 0x1113 /* SO_AWDL_UNRESTRICTED：允许走 AWDL（需 awdl.restricted 授权）*/, &one, sizeof one);
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rb, sizeof rb);
     struct sockaddr_in6 a = {.sin6_len = sizeof a, .sin6_family = AF_INET6, .sin6_port = htons(7126), .sin6_addr = in6addr_any};
     if (bind(s, (void *)&a, sizeof a)) { os_log(L, "udp bind failed %d", errno); return; }
@@ -497,7 +581,7 @@ static void regCB(DNSServiceRef r, DNSServiceFlags f, DNSServiceErrorType e, con
         [_cond broadcast];
     }
     uint32_t gen = _gen;
-    if (slot == 0) { if (_ctlFd >= 0 && _ctlFd != fd) shutdown(_ctlFd, SHUT_RDWR); _ctlFd = fd; }
+    if (slot == 0) { if (_ctlFd >= 0 && _ctlFd != fd) shutdown(_ctlFd, SHUT_RDWR); _ctlFd = fd; uint8_t a = _appActive; [self send:30 bytes:&a len:1]; }   // 告诉 Mac：PadView 在不在前台（决定声音给谁）
     [_cond unlock];
     os_log(L, "mac connected slot %d session %u", slot, sess);
     while (1) { @autoreleasepool {   // 每轮用完的临时对象立即释放（之前不释放：每帧的数据和 GPU 命令一直堆着，几分钟涨到 1GB+，被系统结束）
@@ -508,6 +592,19 @@ static void regCB(DNSServiceRef r, DNSServiceFlags f, DNSServiceErrorType e, con
         NSMutableData *d = [NSMutableData dataWithLength:len];
         if (!readAll(fd, d.mutableBytes, len)) break;
         _bytes += len + 5;
+        if (h[4] == 28 && len >= 12) {   // Mac 的声音：[u32 采样率][u32 序号][int16 立体声…]
+            const uint8_t *q = d.bytes; uint32_t rate = q[0] | q[1] << 8 | q[2] << 16 | (uint32_t)q[3] << 24, n = (len - 12) / 4;
+            uint32_t ats = q[8] | q[9] << 8 | (uint32_t)q[10] << 16; if (len < 12) continue; jitAdd(&gAJ, tsRel(ats, CACurrentMediaTime()), CACurrentMediaTime());
+            const int16_t *sm = (const int16_t *)(q + 12); uint64_t w = atomic_load(&gPrW);
+            for (uint32_t i = 0; i < n; i++) { size_t k = (size_t)((w + i) % PR_FRAMES) * 2; gPR[k] = sm[2 * i]; gPR[k + 1] = sm[2 * i + 1]; }
+            atomic_store(&gPrW, w + n); gPrLastPkt = CACurrentMediaTime();
+            if (rate >= 8000 && rate != _aWantRate) { _aWantRate = rate; dispatch_async(dispatch_get_main_queue(), ^{ [self audioEnsure]; }); }
+            continue; }
+        if (h[4] == 31 && len >= 5) {   // Mac 的音量 / 静音：iPad 系统音量跟着变
+            float v; memcpy(&v, d.bytes, 4); BOOL m = ((const uint8_t *)d.bytes)[4] != 0; gPrGain = m ? 0 : 1;
+            if (v >= 0 && v <= 1) dispatch_async(dispatch_get_main_queue(), ^{ [self setSysVolume:v]; });
+            continue; }
+        if (h[4] == 26 && len >= 1) { BOOL L = ((const uint8_t *)d.bytes)[0] != 0; dispatch_async(dispatch_get_main_queue(), ^{ [self setMacLocked:L]; }); continue; }   // Mac 锁屏状态
         if (h[4] == 20 && len >= 4) { const uint8_t *q = d.bytes; int x = g16(q), y = g16(q + 2);
             _curX = x == 0xFFFF ? -1 : x; _curY = y; if (!_curRecv) _curRecv = CACurrentMediaTime(); atomic_store(&_curDirty, 1); continue; }
         if (h[4] == 21 && len >= 8) { const uint8_t *q = d.bytes; int hx = g16(q), hy = g16(q + 2), w = g16(q + 4), hh = g16(q + 6);
@@ -545,12 +642,12 @@ static void vTryGroup(VFrag *f, int g) {
 }
 static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef img, CMTime pts, CMTime dur) {
     NSData *meta = CFBridgingRelease(src);
-    if (st || !img) { gVBroken = YES; return; }
+    if (st || !img) { gVBroken = YES; gVDecErr++; gVDecErrSt = (int)st; return; }
     [(__bridge VC *)ref drawDecoded:img meta:meta];
 }
 - (void)videoServe {
     int s = socket(AF_INET6, SOCK_DGRAM, 0), one = 1, zero = 0, rb = 8 << 20;
-    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero); setsockopt(s, SOL_SOCKET, 0x1104, &one, sizeof one); setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rb, sizeof rb);
+    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero); setsockopt(s, SOL_SOCKET, 0x1104, &one, sizeof one); setsockopt(s, SOL_SOCKET, 0x1113, &one, sizeof one); setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rb, sizeof rb);
     struct sockaddr_in6 a = {.sin6_len = sizeof a, .sin6_family = AF_INET6, .sin6_port = htons(7128), .sin6_addr = in6addr_any};
     if (bind(s, (void *)&a, sizeof a)) { os_log(L, "video bind failed %d", errno); return; }
     uint8_t b[2048];
@@ -564,16 +661,38 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
         if ((int32_t)(seq - gVNext) >= 64) { for (int i = 0; i < 64; i++) vfFree(&gVF[i]); gVNext = seq; gVBroken = YES; }
         VFrag *f = &gVF[seq % 64];
         if (f->seq != seq || !f->buf) { vfFree(f); f->seq = seq; f->nfrag = nfrag; int ng = (nfrag + VGP - 1) / VGP;
-            f->buf = calloc((size_t)nfrag * VCH, 1); f->have = calloc(nfrag, 1); f->par = malloc((size_t)ng * VCH); f->parHave = calloc(ng, 1); f->t0 = CACurrentMediaTime(); f->len = (uint32_t)nfrag * VCH; }
+            f->buf = calloc((size_t)nfrag * VCH, 1); f->have = calloc(nfrag, 1); f->par = malloc((size_t)ng * VCH); f->parHave = calloc(ng, 1); f->t0 = CACurrentMediaTime(); f->ts = (uint32_t)b[13] << 16 | b[14] << 8 | b[15]; f->len = (uint32_t)nfrag * VCH; }
         if (kind == 0 && idx < nfrag && !f->have[idx]) { memcpy(f->buf + idx * VCH, b + 16, r - 16); if (idx == nfrag - 1) f->len = idx * VCH + (uint32_t)(r - 16); f->have[idx] = 1; f->got++; vTryGroup(f, idx / VGP); }
         else if (kind == 1 && idx < (nfrag + VGP - 1) / VGP) { memcpy(f->par + idx * VCH, b + 16, MIN(VCH, (int)r - 16)); f->parHave[idx] = 1; vTryGroup(f, idx); }
         while (1) {   // 按序交付；前一帧缺而后面已有完整帧 → 判丢，等关键帧
             VFrag *x = &gVF[gVNext % 64];
-            if (x->seq == gVNext && x->buf && x->got >= x->nfrag) { [self decodeVideo:x->buf len:x->len]; vfFree(x); gVNext++; continue; }
+            if (x->seq == gVNext && x->buf && x->got >= x->nfrag) { [self queueVideo:x->buf len:x->len ts:x->ts]; vfFree(x); gVNext++; continue; }
             BOOL later = NO; for (uint32_t k = gVNext + 1; k < gVNext + 64; k++) { VFrag *y = &gVF[k % 64]; if (y->seq == k && y->buf && y->got >= y->nfrag) { later = YES; break; } }
-            if (later && (!(x->seq == gVNext && x->buf) || CACurrentMediaTime() - x->t0 > 0.03)) { vfFree(x); gVNext++; gVBroken = YES; gVidLost++; continue; }
+            if (later && (!(x->seq == gVNext && x->buf) || CACurrentMediaTime() - x->t0 > 0.03)) { vfFree(x); gVNext++; gVBroken = YES; gVidLost++; gVLost2++; continue; }
             break;
         }
+    } }
+}
+/// 按播放时钟排期：这一帧在「Mac 时间戳 + D」时显示（声音在 iPad 上播时，再加上声音的额外缓冲和输出延迟，和声音同一时刻）
+- (void)queueVideo:(const uint8_t *)m len:(uint32_t)len ts:(uint32_t)ts {
+    gVDone++;
+    double now = CACurrentMediaTime(), due = now;
+    if (ts) { int32_t jit = jitAdd(&gVJ, tsRel(ts, now), now);
+        double extra = (_aEng && now - gPrLastPkt < 0.5) ? gPrExtra + MAX(0, _aOutLat - 0.012) : 0;
+        due = now + gPlayD + extra - jit / 1000.0; if (due < now) due = now; }
+    due = MAX(due, _avLastDue); _avLastDue = due;   // 帧序不乱
+    if (!_avQ) { _avQ = [NSMutableArray new]; _avCond = [NSCondition new];
+        NSThread *t = [[NSThread alloc] initWithBlock:^{ [self avLoop]; }]; t.qualityOfService = NSQualityOfServiceUserInteractive; [t start]; }
+    [_avCond lock]; [_avQ addObject:@[[NSData dataWithBytes:m length:len], @(due)]]; [_avCond signal]; [_avCond unlock];
+}
+- (void)avLoop {   // 所有视频帧都从这里按到期时间依次解码（不延后时到期时间就是现在，相当于直接解码）
+    while (1) { @autoreleasepool {
+        [_avCond lock];
+        while (!_avQ.count) [_avCond wait];
+        NSArray *it = _avQ.firstObject; double wait = [it[1] doubleValue] - CACurrentMediaTime();
+        if (wait > 0.0005) { [_avCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:wait]]; [_avCond unlock]; continue; }
+        [_avQ removeObjectAtIndex:0]; [_avCond unlock];
+        NSData *d = it[0]; [self decodeVideo:d.bytes len:(uint32_t)d.length];
     } }
 }
 - (void)requestKey:(uint32_t)region {
@@ -582,7 +701,7 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
 }
 /// 区域帧：[u32 regionId][u16 x][u16 y][u16 w][u16 h][u16 cw][u16 ch][u8 key][u8 nps]{[u16 len][ps]}[AVCC]
 - (void)decodeVideo:(const uint8_t *)m len:(uint32_t)len {
-    uint32_t region = g32(m); BOOL key = m[16]; int nps = m[17]; const uint8_t *q = m + 18;
+    uint32_t region = g32(m); BOOL key = m[16]; int nps = m[17]; const uint8_t *q = m + 18; gVDecIn++;
     if (key && nps) {
         const uint8_t *ps[8]; size_t pl[8]; int n = MIN(nps, 8);
         for (int k = 0; k < nps; k++) { size_t l = g16(q); if (k < 8) { pl[k] = l; ps[k] = q + 2; } q += 2 + l; }
@@ -598,21 +717,25 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
         }
         gVBroken = NO;
     } else if (key) gVBroken = NO;
-    if (gVBroken || !gDec) { [self requestKey:region]; return; }   // 缺参考帧硬解不了：等关键帧
+    if (gVBroken || !gDec) { gVKeyWait++; [self requestKey:region]; return; }   // 缺参考帧硬解不了：等关键帧
     NSData *meta = [NSData dataWithBytes:m length:16];
     size_t dl = len - (q - m); CMBlockBufferRef bb = NULL; CMSampleBufferRef sb = NULL;
     CMBlockBufferCreateWithMemoryBlock(NULL, NULL, dl, NULL, NULL, 0, dl, 0, &bb); CMBlockBufferReplaceDataBytes(q, bb, 0, dl);
     size_t ss = dl; CMSampleBufferCreateReady(NULL, bb, gDecFmt, 1, 0, NULL, 1, &ss, &sb);
-    VTDecompressionSessionDecodeFrame(gDec, sb, 0, (void *)CFBridgingRetain(meta), NULL);
+    void *ref = (void *)CFBridgingRetain(meta);
+    OSStatus de = VTDecompressionSessionDecodeFrame(gDec, sb, 0, ref, NULL);
+    if (de) { CFBridgingRelease(ref); gVDecErr++; gVDecErrSt = (int)de;   // 解码器失效（iPad 锁屏、切后台后系统会作废它）：丢掉重建，等关键帧
+        VTDecompressionSessionInvalidate(gDec); CFRelease(gDec); gDec = NULL; if (gDecFmt) { CFRelease(gDecFmt); gDecFmt = NULL; } gVBroken = YES; [self requestKey:region];
+        os_log(OS_LOG_DEFAULT, "视频解码器失效（%d），重建并请求关键帧", (int)de); }
     CFRelease(sb); CFRelease(bb);
 }
 /// 解码画面 → 按比例画进画布，裁到"这帧区域 ∩ TCP 宣布的归属矩形"；同队列复制到呈现纹理
 - (void)drawDecoded:(CVImageBufferRef)img meta:(NSData *)meta {
     const uint8_t *m = meta.bytes; uint32_t region = g32(m);
     int x = g16(m + 4), y = g16(m + 6), w = g16(m + 8), h = g16(m + 10), cw = g16(m + 12), ch = g16(m + 14);
-    if (region != gORegion || !gOW || !_vidPSO) return;
+    if (region != gORegion || !gOW || !_vidPSO) { gVSkip++; return; }
     int x0 = MAX(x, gOX), y0 = MAX(y, gOY), x1 = MIN(MIN(x + w, gOX + gOW), W), y1 = MIN(MIN(y + h, gOY + gOH), H);
-    if (x1 <= x0 || y1 <= y0) return;
+    if (x1 <= x0 || y1 <= y0) { gVSkip++; return; }
     CVMetalTextureRef ct = NULL;
     size_t tw = CVPixelBufferGetWidth(img), th = CVPixelBufferGetHeight(img);
     if (CVMetalTextureCacheCreateTextureFromImage(NULL, gTexCache, img, NULL, MTLPixelFormatBGRA8Unorm, tw, th, 0, &ct) || !ct) return;
@@ -633,6 +756,7 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { CFRelease(ct); }];
     [cb commit];
     _showRecv = CACurrentMediaTime(); gVidFrames++;
+    { double t = _showRecv; if (gVLastShow && gMotionSince && t - gMotionSince > 0.3) { double iv = t - gVLastShow; if (iv < 0.5) { gVInt[gVIntN++ & 63] = (uint16_t)(iv * 1000); if (iv > 0.1) gVStall++; } } gVLastShow = t; }
     atomic_store(&_dirty, 1);
 }
 
@@ -678,7 +802,7 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
         const uint8_t **tl = malloc(sizeof(uint8_t *) * (total ? total : 1));
         for (int k = 0, o = 0; k < 2; k++) { const uint8_t *q2 = starts[k], *end = (const uint8_t *)parts[k].bytes + parts[k].length;
             for (int t = 0; t < counts[k]; t++) { if (q2 + 13 > end) { counts[k] = t; break; } tl[o++] = q2; q2 += 13 + g32(q2 + 9); }
-            if (k == 0 && q2 + 12 <= end) { gOX = g16(q2); gOY = g16(q2 + 2); gOW = g16(q2 + 4); gOH = g16(q2 + 6); gORegion = g32(q2 + 8); }   // 归属矩形
+            if (k == 0 && q2 + 12 <= end) { BOOL was = gOW != 0; gOX = g16(q2); gOY = g16(q2 + 2); gOW = g16(q2 + 4); gOH = g16(q2 + 6); gORegion = g32(q2 + 8); if (!gOW) gMotionSince = 0; else if (!was) gMotionSince = CACurrentMediaTime(); }   // 归属矩形
         }
         total = counts[0] + counts[1]; c0 = counts[0];
         uint8_t *okTile = calloc(total ? total : 1, 1);
@@ -781,6 +905,110 @@ static void decodeOut(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, C
 // type 14 笔进出范围: [u8 1进入 0离开][u8 1笔尖 3橡皮擦]
 // type 15 多指手势: [u8 手势][u8 阶段 0单次 1开始 2进行 3结束][i32 数值×10000]  手势: 1双指捏合 2双指轻点两下 3双指右扫 4双指左扫
 //         5三指上推 6三指下推 7三指左扫 8三指右扫 9四指捏合 10四指张开 11双指旋转 12三指捏合 13三指张开（Mac 按"系统设置 → iPadBook → 触控"里的设置执行）
+// ── Mac 的声音 ──
+- (void)audioEnsure {
+    uint32_t rate = _aWantRate;
+    if (_aEng.isRunning && _aRate == rate) return;
+    [self audioStop];
+    AVAudioSession *ss = AVAudioSession.sharedInstance; NSError *err = nil;
+    [ss setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:AVAudioSessionCategoryOptionMixWithOthers error:&err];
+    [ss setPreferredIOBufferDuration:0.005 error:nil]; [ss setActive:YES error:&err];
+    AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:2];
+    gPrTarget = (uint32_t)(rate * (gPlayD + gPrExtra)); gPrBuffering = 1; gPrLastUnder = CACurrentMediaTime();
+    const double fr = rate;
+    AVAudioSourceNode *src = [[AVAudioSourceNode alloc] initWithFormat:fmt renderBlock:^OSStatus(BOOL *silence, const AudioTimeStamp *ts, AVAudioFrameCount n, AudioBufferList *o) {
+        float *Lc = o->mBuffers[0].mData, *Rc = o->mNumberBuffers > 1 ? o->mBuffers[1].mData : NULL;
+        uint64_t w = atomic_load(&gPrW), r = atomic_load(&gPrR), avail = w - r; uint32_t tgt = gPrTarget;
+        if (avail > PR_FRAMES / 2 || avail > tgt + fr * 0.12) { r = w - tgt; avail = tgt; }   // 积压太多（时钟漂移、网络一下子涌来）：直接追到目标缓冲
+        double now = CACurrentMediaTime();
+        if (gPrBuffering) {
+            if (avail >= tgt || (avail && now - gPrLastPkt > 0.05)) gPrBuffering = 0;   // 攒够了，或者声音已经停了（剩下的直接播完）
+            else { memset(Lc, 0, n * 4); if (Rc) memset(Rc, 0, n * 4); *silence = YES; return noErr; }
+        }
+        uint32_t k = (uint32_t)MIN(avail, (uint64_t)n);
+        for (uint32_t i = 0; i < k; i++) { size_t j = (size_t)((r + i) % PR_FRAMES) * 2; Lc[i] = gPR[j] * gPrGain / 32768.f; if (Rc) Rc[i] = gPR[j + 1] * gPrGain / 32768.f; }
+        if (k < n) { memset(Lc + k, 0, (n - k) * 4); if (Rc) memset(Rc + k, 0, (n - k) * 4); gPrBuffering = 1;
+            if (now - gPrLastPkt < 0.03) { gPrExtra = MIN(gPrExtra + 0.02, 0.2); gPrLastUnder = now; gPrUnderN++; } }   // 包还在来却播空了 = 网络抖动：临时加缓冲（画面跟着加，保持同步）
+        atomic_store(&gPrR, r + k);
+        return noErr;
+    }];
+    AVAudioEngine *e = [AVAudioEngine new]; [e attachNode:src]; [e connect:src to:e.mainMixerNode format:fmt];
+    atomic_store(&gPrR, atomic_load(&gPrW));
+    if (![e startAndReturnError:&err]) { os_log(OS_LOG_DEFAULT, "Mac 声音：播放启动失败 %{public}@", err); return; }
+    _aEng = e; _aRate = rate; _aOutLat = ss.outputLatency + ss.IOBufferDuration; os_log(OS_LOG_DEFAULT, "Mac 声音：开始播放 %u Hz", rate);
+    if (!_aIdle) _aIdle = [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *t) {   // 5 秒没声音就关掉播放，不占着 iPad 的音频
+        if (self->_aEng && CACurrentMediaTime() - gPrLastPkt > 5) [self audioStop]; }];
+}
+/// 设 iPad 系统音量：用系统音量控件（放在屏幕外，iPad 不再另弹音量提示——Mac 的音量提示已经显示在画面上）
+- (void)setSysVolume:(float)v {
+    UIWindow *w = self.view.window; if (!w) return;
+    if (!_volView) { _volView = [[MPVolumeView alloc] initWithFrame:CGRectMake(-1000, -1000, 200, 40)]; _volView.alpha = 0.01; [w addSubview:_volView]; }
+    UISlider *sl = nil; for (UIView *x in _volView.subviews) if ([x isKindOfClass:UISlider.class]) sl = (UISlider *)x;
+    if (!sl) { os_log(OS_LOG_DEFAULT, "Mac 音量：找不到系统音量控件"); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        [sl setValue:v animated:NO]; [sl sendActionsForControlEvents:UIControlEventValueChanged];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            os_log(OS_LOG_DEFAULT, "Mac 音量：要 %.2f，iPad 现在 %.2f", v, AVAudioSession.sharedInstance.outputVolume); }); });
+}
+- (void)audioStop {
+    if (!_aEng) return;
+    [_aEng stop]; _aEng = nil; _aRate = 0; _aWantRate = 0;
+    [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+    os_log(OS_LOG_DEFAULT, "Mac 声音：停止播放");
+}
+
+// ── 密码键盘 ──
+- (void)setMacLocked:(BOOL)locked {
+    _macLocked = locked;
+    if (!_kpKey) { NSData *k = [NSData dataWithContentsOfFile:@"/var/jb/etc/padview.keypad"]; if (k.length == 32) _kpKey = k; }
+    UIWindow *w = self.view.window;
+    if (!_kbBtn && w && _kpKey) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setImage:[UIImage systemImageNamed:@"keyboard" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:30]] forState:UIControlStateNormal];
+        b.tintColor = UIColor.whiteColor; b.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.6]; b.layer.cornerRadius = 38;
+        b.frame = CGRectMake(w.bounds.size.width - 76 - 32, w.bounds.size.height - 76 - 32, 76, 76);
+        b.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
+        [b addTarget:self action:@selector(kpTap) forControlEvents:UIControlEventTouchUpInside];
+        [w addSubview:b]; _kbBtn = b;   // 放在窗口上、不放在画面视图里：点按钮不会被当成触摸发给 Mac
+        KPField *f = [[KPField alloc] initWithFrame:CGRectMake(-200, -200, 10, 10)];
+        f.secureTextEntry = YES; f.keyboardType = UIKeyboardTypeASCIICapable; f.returnKeyType = UIReturnKeyGo;
+        f.autocorrectionType = UITextAutocorrectionTypeNo; f.autocapitalizationType = UITextAutocapitalizationTypeNone; f.spellCheckingType = UITextSpellCheckingTypeNo;
+        f.smartQuotesType = UITextSmartQuotesTypeNo; f.smartDashesType = UITextSmartDashesTypeNo; f.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
+        f.delegate = self; __weak VC *ws = self; f.onDelete = ^{ [ws kpSeal:2 bytes:NULL len:0]; };
+        [w addSubview:f]; _kpField = f;
+        [NSNotificationCenter.defaultCenter addObserverForName:UIKeyboardDidHideNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { [ws kpKeyboardHidden]; }];
+        os_log(OS_LOG_DEFAULT, "密码键盘就绪");
+    }
+    if (!locked && _kpField.isFirstResponder) { [_kpField resignFirstResponder]; [self becomeFirstResponder]; }
+    _kbBtn.hidden = !locked || _kpField.isFirstResponder;
+    if (_kbBtn) [_kbBtn.superview bringSubviewToFront:_kbBtn];
+}
+- (void)kpTap { [_kpField becomeFirstResponder]; _kbBtn.hidden = YES; }
+- (void)kpKeyboardHidden { _kbBtn.hidden = !_macLocked; if (!_kpField.isFirstResponder) [self becomeFirstResponder]; }
+- (BOOL)textField:(UITextField *)f shouldChangeCharactersInRange:(NSRange)r replacementString:(NSString *)str {
+    if (f != _kpField) return YES;
+    if (!str.length) { [self kpSeal:2 bytes:NULL len:0]; return NO; }
+    __block NSMutableData *chunk = [NSMutableData new];
+    [str enumerateSubstringsInRange:NSMakeRange(0, str.length) options:NSStringEnumerationByComposedCharacterSequences usingBlock:^(NSString *c, NSRange a, NSRange b, BOOL *stop) {
+        NSData *u = [c dataUsingEncoding:NSUTF8StringEncoding];
+        if (chunk.length + u.length > 30) { [self kpSeal:1 bytes:chunk.bytes len:chunk.length]; chunk = [NSMutableData new]; }
+        [chunk appendData:u]; }];
+    if (chunk.length) [self kpSeal:1 bytes:chunk.bytes len:chunk.length];
+    return NO;   // 输入框保持空，不在 iPad 上留下任何字符
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)f { if (f == _kpField) [self kpSeal:3 bytes:NULL len:0]; return NO; }
+/// kind 1 = 文字（UTF‑8）, 2 = 删除, 3 = 回车
+- (void)kpSeal:(uint8_t)kind bytes:(const void *)b len:(size_t)n {
+    if (!_kpKey || n > 34) return;
+    uint8_t pt[40], m[8 + 40 + 32]; pt[0] = kind; if (n) memcpy(pt + 1, b, n); size_t L = 1 + n;
+    uint64_t now = (uint64_t)(NSDate.date.timeIntervalSince1970 * 1e6); _kpCtr = MAX(_kpCtr + 1, now);   // 只增不减：Mac 端拒收重放
+    for (int i = 0; i < 8; i++) m[i] = (uint8_t)(_kpCtr >> (56 - 8 * i));
+    kpCrypt(_kpKey.bytes, m, pt, m + 8, L);
+    uint8_t tag[32]; kpTag(_kpKey.bytes, m, 8 + L, tag); memcpy(m + 8 + L, tag, 16);
+    [self send:27 bytes:m len:(int)(8 + L + 16)];
+    memset(pt, 0, sizeof pt);
+}
+
 - (void)send:(uint8_t)type bytes:(const uint8_t *)b len:(int)n {
     NSData *d = [NSData dataWithBytes:b length:n];
     dispatch_async(_sendQ, ^{

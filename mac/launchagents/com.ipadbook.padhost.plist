@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>com.ipadbook.padhost</string>
-  <key>ProgramArguments</key><array><string>/Users/YOU/Documents/Scripts/padlink/host/PadHost</string></array>
+  <key>ProgramArguments</key><array><string>/Users/YOU/Documents/Scripts/padlink/host/PadHost.app/Contents/MacOS/PadHost</string></array>
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardErrorPath</key><string>/Users/YOU/Documents/Scripts/padlink/host/padhost.log</string>
   <key>StandardOutPath</key><string>/Users/YOU/Documents/Scripts/padlink/host/padhost.log</string>

@@ -10,15 +10,83 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import CoreAudio
 
 // MARK: - 配置
 let home = FileManager.default.homeDirectoryForCurrentUser.path
 let dir = "\(home)/Documents/Scripts/mackbd"
-let sshKey = "\(home)/.ssh/jb_ed25519"
-let remoteCmd = "/var/jb/usr/libexec/mackbd/pyhid /var/jb/usr/libexec/mackbd/mackbdd.py"
 let defaults = UserDefaults(suiteName: "com.ipadbook.mackbd")!
 let ipadUDID = defaults.string(forKey: "udid") ?? "any"   // defaults write com.ipadbook.mackbd udid <UDID>；any = USB 上第一台设备
-let lanHosts = (defaults.array(forKey: "hosts") as? [String]) ?? ["iPad.local"]   // defaults write com.ipadbook.mackbd hosts -array <iPad 的 IP 或主机名>
+let sshKey = "\(home)/.ssh/jb_ed25519"
+// ── iPad 模式时 Mac 喇叭静音（只听 iPad 自己的声音）；回到 Mac 模式、控制通道断开、MacKBD 退出时恢复原状 ──
+let muteFlag = "\(home)/Documents/Scripts/mackbd/mac-muted-by-mackbd"   // 存在 = 是 MacKBD 静音的（崩溃后重启能恢复）
+func defaultOutput() -> AudioObjectID? {
+    var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var d = AudioObjectID(0); var sz = UInt32(MemoryLayout<AudioObjectID>.size)
+    return AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &sz, &d) == noErr && d != 0 ? d : nil
+}
+func outMute(_ d: AudioObjectID) -> Bool? {
+    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+    var v = UInt32(0); var sz = UInt32(4); return AudioObjectGetPropertyData(d, &a, 0, nil, &sz, &v) == noErr ? v != 0 : nil
+}
+func setOutMute(_ d: AudioObjectID, _ m: Bool) {
+    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+    var v = UInt32(m ? 1 : 0); _ = AudioObjectSetPropertyData(d, &a, 0, nil, 4, &v)
+}
+var macMutedByUs = FileManager.default.fileExists(atPath: muteFlag)
+func setMacMute(_ want: Bool) {
+    guard want != macMutedByUs, let d = defaultOutput() else { return }
+    if want {
+        if outMute(d) == true { return }   // 本来就是静音：不接管，也就不会在回来时误开声音
+        setOutMute(d, true); FileManager.default.createFile(atPath: muteFlag, contents: nil); macMutedByUs = true; log("iPad 模式：Mac 喇叭静音")
+    } else {
+        setOutMute(d, false); try? FileManager.default.removeItem(atPath: muteFlag); macMutedByUs = false; log("Mac 喇叭恢复")
+    }
+}
+let remoteCmd = "/var/jb/usr/libexec/mackbd/pyhid /var/jb/usr/libexec/mackbd/mackbdd.py"
+/// iPad 在家里网络上的地址不再写死：后台每 3 秒按名字查一次，只采用和 Mac 的 Wi‑Fi（en0）同一网段的 IPv4；查不到沿用上次的
+final class LanIP {
+    static let shared = LanIP()
+    private let lock = NSLock(); private var ip = "iPad.local"
+    var current: String { lock.lock(); defer { lock.unlock() }; return ip }
+    private init() {
+        Thread.detachNewThread { [self] in while true { autoreleasepool { refresh() }; Thread.sleep(forTimeInterval: 3) } }
+    }
+    private func refresh() {
+        var net: UInt32 = 0, mask: UInt32 = 0
+        var ia: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ia) == 0 {
+            var p = ia
+            while let q = p {
+                if String(cString: q.pointee.ifa_name) == "en0", let a = q.pointee.ifa_addr, a.pointee.sa_family == sa_family_t(AF_INET), let m = q.pointee.ifa_netmask {
+                    mask = UInt32(bigEndian: m.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr })
+                    net = UInt32(bigEndian: a.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }) & mask
+                    break
+                }
+                p = q.pointee.ifa_next
+            }
+            freeifaddrs(ia)
+        }
+        guard mask != 0 else { return }
+        var hints = addrinfo(); hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo("iPad.local", "22", &hints, &res) == 0 else { return }
+        defer { freeaddrinfo(res) }
+        var r = res
+        while let x = r {
+            var a = x.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            if UInt32(bigEndian: a.s_addr) & mask == net {
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN)); inet_ntop(AF_INET, &a, &buf, socklen_t(INET_ADDRSTRLEN))
+                let s = String(cString: buf)
+                lock.lock(); let changed = s != ip; ip = s; lock.unlock()
+                if changed { log("iPad 在家里网络上的地址：\(s)") }
+                return
+            }
+            r = x.pointee.ai_next
+        }
+    }
+}
+var lanHosts: [String] { (defaults.array(forKey: "hosts") as? [String]) ?? [LanIP.shared.current, "iPad.local"] }
 let pointerScale = defaults.object(forKey: "pointerScale") as? Double ?? 1.0
 let scrollStep = defaults.object(forKey: "scrollStep") as? Double ?? 12.0
 let scrollSign = defaults.object(forKey: "scrollSign") as? Double ?? 1.0
@@ -60,7 +128,7 @@ final class Link {
     var isUp: Bool { proc?.isRunning ?? false }
 
     private func sshArgs(_ extra: [String], host: String) -> [String] {
-        ["-i", sshKey, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2",
+        ["-i", sshKey, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", host == "ipad-awdl" ? "ConnectTimeout=8" : "ConnectTimeout=2",   // AWDL 建连要 1–4 秒
          "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=2", "-o", "StrictHostKeyChecking=accept-new",
          "-o", "HostKeyAlias=ipadbook-ipad", "-o", "Compression=no", "-o", "IPQoS=lowdelay", "-T"]
             + extra + ["root@\(host)", remoteCmd]
@@ -71,6 +139,7 @@ final class Link {
         var routes: [(String, [String])] = [
             ("USB", sshArgs(["-o", "ProxyCommand=\(dir)/usbmux_proxy.py \(ipadUDID) 22"], host: "ipad-usb"))]
         for h in lanHosts { routes.append((h, sshArgs([], host: h))) }
+        routes.append(("AWDL", sshArgs(["-o", "ProxyCommand=\(dir)/awdlpipe 22"], host: "ipad-awdl")))   // 没有 USB、也没有家里网络：经 AWDL 直连
         for (name, args) in routes where tryRoute(name, args) { route = name; return true }
         return false
     }
@@ -88,12 +157,13 @@ final class Link {
             ok = String(data: o.fileHandleForReading.availableData, encoding: .utf8)?.contains("READY") ?? false
             sem.signal()
         }
-        if sem.wait(timeout: .now() + 4) == .timedOut || !ok { p.terminate(); return false }
+        if sem.wait(timeout: .now() + (name == "AWDL" ? 10 : 4)) == .timedOut || !ok { p.terminate(); return false }   // AWDL 建连 + ssh 握手要更久
         proc = p; inPipe = i.fileHandleForWriting
         p.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async { self?.proc = nil; self?.inPipe = nil; self?.onDrop?() }
         }
         log("link up via \(name)")
+        if name == "AWDL" { watchUpgradeFromAWDL(p, port: 22, what: "键鼠通道") }
         return true
     }
 
@@ -118,6 +188,7 @@ final class Ctl {
     private var proc: Process?
     private var inH: FileHandle?
     var onFront: ((Bool) -> Void)?
+    var lastRx = Date()
     private(set) var route = ""
     var isUp: Bool { proc?.isRunning ?? false }
 
@@ -125,7 +196,8 @@ final class Ctl {
         if isUp { return true }
         let routes: [(String, String, [String])] = [
             ("USB", "/usr/bin/python3", ["-I", "\(dir)/usbmux_proxy.py", ipadUDID, "7124"]),
-            ("LAN", "/usr/bin/nc", [lanHosts.first ?? "iPad.local", "7124"])]
+            ("LAN", "/usr/bin/nc", ["-G", "1", LanIP.shared.current, "7124"]),   // -G 1：iPad 不在家里网络上时 1 秒就放弃（以前要等一分多钟）
+            ("AWDL", "\(dir)/awdlpipe", ["7124"])]   // 没有 USB、也没有家里网络：经 AWDL 直连 iPad 上的中转服务
         for (name, exe, args) in routes where tryRoute(name, exe, args) { route = name; return true }
         return false
     }
@@ -137,18 +209,29 @@ final class Ctl {
         let rd = o.fileHandleForReading
         let sem = DispatchSemaphore(value: 0); var first = ""
         DispatchQueue.global().async { first = String(data: rd.availableData, encoding: .utf8) ?? ""; sem.signal() }
-        if sem.wait(timeout: .now() + 3) == .timedOut || !first.contains("front") { p.terminate(); return false }
+        if sem.wait(timeout: .now() + (name == "AWDL" ? 6 : 3)) == .timedOut || !first.contains("front") { p.terminate(); return false }
         proc = p; inH = i.fileHandleForWriting
         log("ctl up via \(name)")
+        if name == "AWDL" { watchUpgradeFromAWDL(p, port: 7124, what: "控制通道") }
         handle(first)
+        lastRx = Date()
         DispatchQueue.global().async { [weak self] in
             while true {
                 let d = rd.availableData
                 if d.isEmpty { break }
+                self?.lastRx = Date()
                 self?.handle(String(data: d, encoding: .utf8) ?? "")
             }
         }
-        p.terminationHandler = { [weak self] _ in DispatchQueue.main.async { self?.proc = nil; self?.inH = nil; log("ctl down") } }
+        // 心跳：每 2 秒问一次 padctl，5 秒没回音 = 这条线路已经不通（比如 iPad 离开了家里网络），结束它，按 USB → 家里网络 → AWDL 重连
+        let w = DispatchSource.makeTimerSource(queue: .global()); w.schedule(deadline: .now() + 2, repeating: 2)
+        w.setEventHandler { [weak self, weak p] in
+            guard let self = self, let p = p, p.isRunning else { w.cancel(); return }
+            try? self.inH?.write(contentsOf: Data("ping\n".utf8))
+            if Date().timeIntervalSince(self.lastRx) > 5 { log("ctl \(name) 5 秒无回应，重连"); p.terminate(); w.cancel() }
+        }
+        w.resume()
+        p.terminationHandler = { [weak self] _ in DispatchQueue.main.async { self?.proc = nil; self?.inH = nil; log("ctl down"); setMacMute(false) } }   // 不知道 iPad 在干什么了：Mac 喇叭先恢复
         return true
     }
     private func handle(_ text: String) {
@@ -160,7 +243,33 @@ final class Ctl {
     func send(_ cmd: String) { try? inH?.write(contentsOf: (cmd + "\n").data(using: .utf8)!) }
 }
 
+/// 家里网络上 iPad 的某个端口现在能不能连上（0.5 秒内）——用来从 AWDL 换回家里网络
+func lanReachable(_ port: UInt16) -> Bool {
+    let host = LanIP.shared.current
+    let fd = socket(AF_INET, SOCK_STREAM, 0); guard fd >= 0 else { return false }; defer { close(fd) }
+    var a = sockaddr_in(); a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); a.sin_family = sa_family_t(AF_INET); a.sin_port = port.bigEndian
+    guard inet_pton(AF_INET, host, &a.sin_addr) == 1 else { return false }
+    _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+    let r = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+    if r == 0 { return true }
+    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+    guard poll(&pfd, 1, 500) == 1 else { return false }
+    var err: Int32 = 0; var len = socklen_t(MemoryLayout<Int32>.size); getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)
+    return err == 0
+}
+/// 在 AWDL 上时每 10 秒看一下家里网络；通了就结束 AWDL 那条（重连时会先选家里网络），免得 AWDL 一直开着干扰 Wi‑Fi
+func watchUpgradeFromAWDL(_ p: Process, port: UInt16, what: String) {
+    let t = DispatchSource.makeTimerSource(queue: .global()); t.schedule(deadline: .now() + 10, repeating: 10)
+    t.setEventHandler { [weak p] in
+        guard let p = p, p.isRunning else { t.cancel(); return }
+        if lanReachable(port) { log("\(what)：家里网络恢复，从 AWDL 换回"); p.terminate(); t.cancel() }
+    }
+    t.resume()
+}
+
 // MARK: - 主逻辑
+_ = LanIP.shared   // 启动时就开始找 iPad 的地址
+setMacMute(false)   // 上次异常退出时留下的静音：先恢复，等知道模式再说
 enum Mode: String { case auto, sidecar, off }
 
 final class Bridge {
@@ -195,10 +304,12 @@ final class Bridge {
 
     /// PadView 到前台 → Mac 模式：键鼠留给 Mac、开 PadHost；离开前台 → iPad 模式：键鼠给 iPad，60 秒后关 PadHost
     var frontPending: DispatchWorkItem?
+    var frontKnown = false
     /// 前台变化：回到 PadView 立刻生效；离开 PadView 要持续 1.5 秒才算（PadView 重启/闪一下不会把键鼠抢去 iPad 再抢回来）
     func setFront(_ f: Bool) {
         frontPending?.cancel(); frontPending = nil
-        guard f != ipadFront else { return }
+        frontKnown = true
+        guard f != ipadFront else { setMacMute(!f); return }   // 启动后第一次知道是 iPad 模式，也要静音
         if !f {
             let w = DispatchWorkItem { [weak self] in self?.frontPending = nil; self?.applyFront(false) }
             frontPending = w; DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: w)
@@ -210,6 +321,7 @@ final class Bridge {
         guard f != ipadFront else { return }
         ipadFront = f
         log(f ? "iPad 前台 = PadView → Mac 模式" : "iPad 前台 = 其他 App → iPad 模式")
+        setMacMute(!f)
         padStop?.cancel(); padStop = nil
         if f { stopRouting(sound: false); padHost(true) }
         else {
@@ -470,7 +582,7 @@ guard let tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTa
 bridge.tap = tap
 CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
 CGEvent.tapEnable(tap: tap, enable: true)
-signal(SIGTERM) { _ in CGAssociateMouseAndMouseCursorPosition(1); exit(0) }
+signal(SIGTERM) { _ in CGAssociateMouseAndMouseCursorPosition(1); if macMutedByUs, let d = defaultOutput() { setOutMute(d, false); try? FileManager.default.removeItem(atPath: muteFlag) }; exit(0) }
 
 // 外部控制：notifyutil -p com.ipadbook.mackbd.{auto,sidecar,off,toggle}
 let center = CFNotificationCenterGetDarwinNotifyCenter()

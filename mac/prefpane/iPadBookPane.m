@@ -84,11 +84,29 @@ static NSTextField *label(NSString *s, CGFloat size, NSColor *c) {
     NSButton *reset = [NSButton buttonWithTitle:@"恢复默认" target:self action:@selector(reset:)];
     [col addArrangedSubview:reset];
 
+    // 「声音」页：无线时由 iPad 播放 Mac 的声音（com.ipadbook.settings / audioToIPad，默认开；PadHost 每秒读一次，改完立即生效）
+    NSTabViewItem *snd = [[NSTabViewItem alloc] initWithIdentifier:@"sound"]; snd.label = @"声音"; [tabs addTabViewItem:snd];
+    NSStackView *sc = [NSStackView stackViewWithViews:@[]]; sc.orientation = NSUserInterfaceLayoutOrientationVertical; sc.alignment = NSLayoutAttributeLeading; sc.spacing = 10;
+    sc.edgeInsets = NSEdgeInsetsMake(16, 20, 16, 20);
+    NSButton *au = [NSButton checkboxWithTitle:@"无线时用 iPad 播放 Mac 的声音" target:self action:@selector(audioToggle:)];
+    CFPropertyListRef av = CFPreferencesCopyAppValue(CFSTR("audioToIPad"), kDomain);
+    au.state = (!av || (CFGetTypeID(av) == CFBooleanGetTypeID() && CFBooleanGetValue(av))) ? NSControlStateValueOn : NSControlStateValueOff; if (av) CFRelease(av);
+    [sc addArrangedSubview:au];
+    NSTextField *an = label(@"连着家里 Wi‑Fi 或 AWDL 直连、且 iPad 正在显示 Mac 时，Mac 的声音改由 iPad 播放，Mac 喇叭静音；这时 Mac 键盘的音量键调的是 iPad 的音量。插 USB 线或切到 iPad 模式时，声音回到 Mac 喇叭。", 12, NSColor.secondaryLabelColor);
+    [an.widthAnchor constraintEqualToConstant:580].active = YES; [sc addArrangedSubview:an];
+    NSView *sbox = snd.view ?: [NSView new]; snd.view = sbox;
+    sc.translatesAutoresizingMaskIntoConstraints = NO; [sbox addSubview:sc];
+    [NSLayoutConstraint activateConstraints:@[[sc.topAnchor constraintEqualToAnchor:sbox.topAnchor], [sc.leadingAnchor constraintEqualToAnchor:sbox.leadingAnchor]]];
+
     NSView *box = touch.view ?: [NSView new]; touch.view = box;
     col.translatesAutoresizingMaskIntoConstraints = NO; [box addSubview:col];
     [NSLayoutConstraint activateConstraints:@[[col.topAnchor constraintEqualToAnchor:box.topAnchor], [col.leadingAnchor constraintEqualToAnchor:box.leadingAnchor]]];
     self.mainView = root;
     return root;
+}
+- (void)audioToggle:(NSButton *)b {
+    CFPreferencesSetAppValue(CFSTR("audioToIPad"), b.state == NSControlStateValueOn ? kCFBooleanTrue : kCFBooleanFalse, kDomain);
+    CFPreferencesAppSynchronize(kDomain);
 }
 - (void)showValue:(NSString *)v pop:(NSPopUpButton *)pop extra:(NSTextField *)extra {
     NSString *pick = v; if ([v hasPrefix:@"key:"]) pick = @"key:"; else if ([v hasPrefix:@"open:"]) pick = @"open:";
